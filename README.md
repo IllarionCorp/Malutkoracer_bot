@@ -37,11 +37,116 @@ ADMIN_IDS=
 
 Compose передаёт настройки из `.env` в окружение контейнера. В образ копируются исходники и зависимости; `.env` и прежние данные SQLite исключены из контекста сборки через `.dockerignore`.
 
-## Подключение к PostgreSQL на хосте
+## Развёртывание PostgreSQL на хосте
 
 В Compose используется [сеть хоста Linux](https://docs.docker.com/engine/network/drivers/host/) (`network_mode: host`), поэтому `127.0.0.1:5432` внутри контейнера ведёт к PostgreSQL на этом же сервере. Если база находится на другом сервере, укажи его адрес в `DATABASE_URL`.
 
 База должна существовать; таблицы и индексы бот создаст автоматически. Роли из `DATABASE_URL` нужны права подключения к базе и создания таблиц в выбранной схеме. Для новых таблиц владельцем станет эта роль.
+
+### Установка и запуск службы
+
+Пример новой установки рассчитан на Ubuntu 24.04+ или Debian 12+. Команды выполняй от `root` на Linux-хосте:
+
+```bash
+apt update
+apt install -y postgresql postgresql-client
+systemctl enable --now postgresql
+pg_lsclusters
+```
+
+В выводе `pg_lsclusters` найди кластер со статусом `online` и его порт. Ниже используется `5432`; если выбранный кластер работает на другом порту, подставь его в команды проверки и `DATABASE_URL`.
+
+Устанавливается версия PostgreSQL из репозитория системы. Для выбора другой версии используй [официальный репозиторий PostgreSQL для Ubuntu](https://www.postgresql.org/download/linux/ubuntu/). Дополнительные сведения об установке — в [документации Ubuntu](https://ubuntu.com/server/docs/how-to/databases/install-postgresql/).
+
+Если PostgreSQL уже установлена и работает, переходи к подготовке базы. Если роль и база для бота также уже созданы, переходи к проверке подключения.
+
+### Создание пользователя и базы
+
+Открой консоль PostgreSQL от администратора:
+
+```bash
+su - postgres -c "psql -d postgres"
+```
+
+Внутри `psql` создай роль бота и задай ей пароль:
+
+```sql
+CREATE USER booking_bot;
+SET password_encryption = 'scram-sha-256';
+\password booking_bot
+```
+
+Введи новый пароль дважды. Затем создай базу с владельцем `booking_bot` и выдай права на схему:
+
+```sql
+CREATE DATABASE booking_bot OWNER booking_bot ENCODING 'UTF8' TEMPLATE template0;
+\connect booking_bot
+GRANT USAGE, CREATE ON SCHEMA public TO booking_bot;
+\q
+```
+
+Команды создания роли и базы выполняются один раз. Пользователь PostgreSQL `booking_bot` отвечает за доступ к данным; Linux-пользователь `bookingbot` владеет файлами проекта.
+
+### Проверка подключения и настройка бота
+
+Проверь вход с паролем по TCP, который будет использовать бот:
+
+```bash
+psql -h 127.0.0.1 -p 5432 -U booking_bot -d booking_bot -W -c 'SELECT current_user, current_database();'
+```
+
+Введи пароль роли PostgreSQL. В результате должны появиться пользователь `booking_bot` и база `booking_bot`.
+
+В `.env` проекта укажи тот же пароль и порт:
+
+```dotenv
+DATABASE_URL=postgresql://booking_bot:ПАРОЛЬ_POSTGRES@127.0.0.1:5432/booking_bot
+```
+
+Спецсимволы в пароле кодируй для URL, как описано в подготовке к запуску. После этого переходи к сборке образа и выполни `docker compose run --rm bot --check`.
+
+### Смена пароля PostgreSQL
+
+От `root` открой `psql`:
+
+```bash
+su - postgres -c "psql -d postgres"
+```
+
+Внутри консоли выполни:
+
+```sql
+SET password_encryption = 'scram-sha-256';
+\password booking_bot
+```
+
+Введи новый пароль дважды и выйди командой `\q`. Обнови пароль в серверном `.env`, проверь подключение через `docker compose run --rm bot --check` и примени настройки работающего контейнера:
+
+```bash
+docker compose up -d --force-recreate bot
+```
+
+### Если доступ по TCP запрещён
+
+Если `psql` сообщает `no pg_hba.conf entry`, узнай путь к файлу правил доступа:
+
+```bash
+su - postgres -c "psql -d postgres -Atc 'SHOW hba_file;'"
+```
+
+Открой выведенный файл и добавь правило для подключения бота с этого хоста. Размести его перед более общими правилами, запрещающими такое подключение:
+
+```text
+host    booking_bot    booking_bot    127.0.0.1/32    scram-sha-256
+```
+
+Перечитай конфигурацию и повтори проверку через `psql`:
+
+```bash
+su - postgres -c "psql -d postgres -c 'SELECT pg_reload_conf();'"
+```
+
+Порядок применения правил описан в [документации PostgreSQL по pg_hba.conf](https://www.postgresql.org/docs/current/auth-pg-hba-conf.html).
 
 ## Сборка и проверка подключения
 
