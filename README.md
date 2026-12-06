@@ -76,14 +76,27 @@ SET password_encryption = 'scram-sha-256';
 \password booking_bot
 ```
 
-Введи новый пароль дважды. Затем создай базу с владельцем `booking_bot` и выдай права на схему:
+Введи новый пароль дважды. Затем создай базу с владельцем `booking_bot`:
 
 ```sql
 CREATE DATABASE booking_bot OWNER booking_bot ENCODING 'UTF8' TEMPLATE template0;
-\connect booking_bot
-GRANT USAGE, CREATE ON SCHEMA public TO booking_bot;
-\q
 ```
+
+Дождись сообщения `CREATE DATABASE`. Теперь введи следующую команду отдельной строкой и нажми Enter:
+
+```text
+\connect booking_bot
+```
+
+Команды `psql`, начинающиеся с `\`, вводи отдельно от SQL-команд. Например, если после `\connect booking_bot` на той же строке окажется `GRANT USAGE, CREATE ...`, слово `CREATE` будет воспринято как порт подключения.
+
+Убедись, что подключение переключилось на базу `booking_bot`, затем выдай права на схему:
+
+```sql
+GRANT USAGE, CREATE ON SCHEMA public TO booking_bot;
+```
+
+Выйди из `psql` командой `\q`, также введённой отдельной строкой.
 
 Команды создания роли и базы выполняются один раз. Пользователь PostgreSQL `booking_bot` отвечает за доступ к данным; Linux-пользователь `bookingbot` владеет файлами проекта.
 
