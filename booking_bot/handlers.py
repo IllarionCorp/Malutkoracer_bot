@@ -7,6 +7,7 @@ from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .config import Settings
+from .pricing import per_car_hourly_price
 from .service import BookingService, money, normalize_map_url, normalize_plate, parse_price
 from .storage import Availability, Booking, BookingError, Participant
 
@@ -32,9 +33,12 @@ class TrackBot:
     def local(self, timestamp: int, pattern: str = "%d.%m.%Y %H:%M") -> str:
         return datetime.fromtimestamp(timestamp, self.settings.timezone).strftime(pattern)
 
-    def window_text(self, window: Availability) -> str:
-        return (f"{self.local(window.starts_at)} — {self.local(window.ends_at, '%H:%M')} · "
-                f"{money(window.hourly_price)}/ч · мест: {window.capacity}")
+    def window_text(self, window: Availability, *, admin: bool = False) -> str:
+        text = (f"{self.local(window.starts_at)} — {self.local(window.ends_at, '%H:%M')} · "
+                f"{money(window.hourly_price)}/ч с человека · мест: {window.capacity}")
+        if admin and window.total_hourly_price is not None:
+            text += f"\nОбщая цена часа: {money(window.total_hourly_price)}"
+        return text
 
     def participant_text(self, participant: Participant) -> str:
         nickname = (f"@{participant.username}" if participant.username else
@@ -89,7 +93,8 @@ class TrackBot:
                 "/rules — правила посещения\n/directions — схема проезда\n"
                 "/my — мои брони и отмена\n/cancel — прервать ввод\n"
                 "/id — мой Telegram ID\n\nБронь оформляется на целое число часов. "
-                "Стоимость равна цене часа, умноженной на длительность. "
+                "Цена часа с человека рассчитана из общей цены часа и максимума машин. "
+                "Стоимость брони равна этой цене, умноженной на длительность. "
                 "Отменить свою бронь можно до начала сеанса.")
         if self.is_admin(update.effective_user.id):
             text += "\n\n/admin — управление\n/addslot — добавить дату, время, цену и места\n/slots — окна записи"
@@ -242,7 +247,7 @@ class TrackBot:
                             f"{self.store.remaining(starts_at, starts_at + hours * 3600, window.capacity)}",
                             callback_data=f"hours:{window_id}:{starts_at}:{hours}") for hours in durations], 2)
         rows.append([Button("Другое время", callback_data=f"window:{window_id}")])
-        await message.reply_text(f"Начало: {self.local(starts_at)}\nЦена часа: {money(window.hourly_price)}\n\nСколько часов нужно?",
+        await message.reply_text(f"Начало: {self.local(starts_at)}\nЦена часа с человека: {money(window.hourly_price)}\n\nСколько часов нужно?",
                                  reply_markup=Keyboard(rows))
 
     async def show_bookings(self, message: Message, user_id: int, page: int, *, admin: bool = False) -> None:
@@ -282,7 +287,7 @@ class TrackBot:
     async def show_windows(self, message: Message, page: int) -> None:
         windows = self.store.windows(int(self.service.now().timestamp()))
         shown = windows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
-        text = "\n\n".join(f"Окно #{window.id}\n{self.window_text(window)}" for window in shown)
+        text = "\n\n".join(f"Окно #{window.id}\n{self.window_text(window, admin=True)}" for window in shown)
         rows = [[Button(f"Закрыть запись в окно #{window.id}", callback_data=f"admin:closeask:{window.id}")]
                 for window in shown]
         navigation = []
@@ -327,11 +332,13 @@ class TrackBot:
                 case "admin_time":
                     flow["starts_at"], flow["ends_at"] = self.service.parse_times(flow["day"], text)
                     flow["stage"] = "admin_price"
-                    await update.message.reply_text("Укажи цену одного часа в рублях, например 2500.")
+                    await update.message.reply_text("Укажи общую цену часа для всех машин в рублях, например 12000.\n"
+                                                    "Я разделю её на максимальное количество машин и рассчитаю цену с человека.")
                 case "admin_price":
-                    flow["hourly_price"] = parse_price(text)
+                    flow["total_hourly_price"] = parse_price(text)
                     flow["stage"] = "admin_capacity"
-                    await update.message.reply_text("Сколько автомобилей могут одновременно быть на треке в этом окне?\nУкажи целое число от 1 до 1000.")
+                    await update.message.reply_text("Укажи максимальное количество машин на треке одновременно: от 1 до 1000.\n"
+                                                    "Общая цена часа будет разделена на это число.")
                 case "admin_capacity":
                     try:
                         capacity = int(text.strip())
@@ -340,10 +347,15 @@ class TrackBot:
                     if not 1 <= capacity <= 1000:
                         raise BookingError("Количество мест должно быть целым числом от 1 до 1000.")
                     flow["capacity"] = capacity
+                    flow["hourly_price"] = per_car_hourly_price(flow["total_hourly_price"], capacity)
                     flow["stage"] = "admin_confirm"
+                    rounding = ("\nЦена с человека округлена вверх до копейки."
+                                if flow["total_hourly_price"] % capacity else "")
                     await update.message.reply_text(
                         f"Открыть запись?\n{self.local(flow['starts_at'])} — {self.local(flow['ends_at'])}\n"
-                        f"Цена часа: {money(flow['hourly_price'])}\nМест для автомобилей: {capacity}",
+                        f"Общая цена часа: {money(flow['total_hourly_price'])}\n"
+                        f"Максимум машин: {capacity}\n"
+                        f"С человека: {money(flow['hourly_price'])}/ч{rounding}",
                         reply_markup=Keyboard([[Button("Открыть запись", callback_data=f"admin:save:{flow['nonce']}")],
                                                [Button("Отмена", callback_data="admin:menu")]]),
                     )
@@ -493,16 +505,16 @@ class TrackBot:
                 if parts[2] != flow["nonce"]:
                     raise BookingError("Это старое подтверждение. Начни заново: /addslot.")
                 window = self.store.add_window(starts_at=flow["starts_at"], ends_at=flow["ends_at"],
-                                               hourly_price=flow["hourly_price"], admin_id=user_id,
+                                               total_hourly_price=flow["total_hourly_price"], admin_id=user_id,
                                                capacity=flow["capacity"],
                                                now=int(self.service.now().timestamp()))
                 context.user_data.pop("flow", None)
-                await message.reply_text(f"Запись открыта! Окно #{window.id}\n{self.window_text(window)}")
+                await message.reply_text(f"Запись открыта! Окно #{window.id}\n{self.window_text(window, admin=True)}")
                 await self.show_admin(message)
             case "closeask":
                 window = self.service.window(int(parts[2]))
                 await message.reply_text(
-                    "Закрыть это окно для новых записей? Уже созданные брони сохранятся.\n\n" + self.window_text(window),
+                    "Закрыть это окно для новых записей? Уже созданные брони сохранятся.\n\n" + self.window_text(window, admin=True),
                     reply_markup=Keyboard([[Button("Закрыть запись", callback_data=f"admin:close:{window.id}")],
                                            [Button("Оставить открытым", callback_data="admin:slots:0")]]),
                 )

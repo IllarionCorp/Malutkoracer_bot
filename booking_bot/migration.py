@@ -10,6 +10,7 @@ from .storage import BookingStore
 TABLE_COLUMNS = {
     "availability": (
         "id", "starts_at", "ends_at", "hourly_price", "capacity", "status", "created_by", "created_at",
+        "total_hourly_price",
     ),
     "bookings": (
         "id", "window_id", "user_id", "full_name", "username", "car_plate", "starts_at", "ends_at",
@@ -49,7 +50,9 @@ def migrate_sqlite(store: BookingStore, path: Path) -> dict[str, int]:
                 values = []
                 for row in rows:
                     record = dict(row)
-                    record.setdefault("capacity", 1)
+                    if table == "availability":
+                        record.setdefault("capacity", 1)
+                        record.setdefault("total_hourly_price", None)
                     values.append(tuple(record[column] for column in columns))
                 query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
                     sql.Identifier(table),
