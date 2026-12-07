@@ -6,7 +6,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from .config import Settings
-from .storage import Availability, Booking, BookingError, BookingStore
+from .storage import Availability, Booking, BookingError, BookingStore, SpectatorBooking
 
 
 def money(kopecks: int) -> str:
@@ -114,6 +114,17 @@ class BookingService:
 
     def starts(self, window: Availability) -> list[int]:
         return [hour.starts_at for hour in self.hour_availability(window) if hour.remaining > 0]
+
+    def spectator_available(self, window: Availability) -> bool:
+        return (window.status == "open" and window.starts_at > int(self.now().timestamp())
+                and self.store.spectator_remaining(window.id) > 0)
+
+    def spectate(self, *, window_id: int, user_id: int, full_name: str,
+                 username: str | None, car_plate: str, request_key: str) -> SpectatorBooking:
+        return self.store.create_spectator(
+            window_id=window_id, user_id=user_id, full_name=full_name[:256], username=username,
+            car_plate=normalize_plate(car_plate), now=int(self.now().timestamp()), request_key=request_key,
+        )
 
     def durations(self, window_id: int, starts_at: int) -> list[int]:
         window = self.window(window_id)

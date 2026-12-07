@@ -10,7 +10,7 @@ from .config import Settings
 from .payments import PENDING_STATUSES, RESERVED_STATUSES, STATUS_LABELS, normalize_payment_url
 from .pricing import per_car_hourly_price
 from .service import BookingService, money, normalize_map_url, normalize_plate, parse_price
-from .storage import Availability, Booking, BookingError, Participant
+from .storage import Availability, Booking, BookingError, Participant, SPECTATOR_CAPACITY, SpectatorBooking
 
 
 logger = logging.getLogger(__name__)
@@ -63,7 +63,7 @@ class TrackBot:
         return text
 
     def main_keyboard(self, user_id: int) -> Keyboard:
-        rows = [[Button("Забронировать трек", callback_data="book:0")],
+        rows = [[Button("Забронировать трек", callback_data="book:start")],
                 [Button("Места и участники", callback_data="schedule:0")],
                 [Button("Мои брони", callback_data="my:0")],
                 [Button("Правила", callback_data="rules"), Button("Схема проезда", callback_data="directions")]]
@@ -88,7 +88,9 @@ class TrackBot:
         context.user_data.pop("flow", None)
         await update.message.reply_text(
             f"{self.settings.track_name}\n\nВыбери свободное время, количество часов и укажи госномер. "
-            f"Я покажу стоимость и ссылку на сбор. После оплаты бронь подтвердит администратор.\n\nВремя: {self.settings.timezone.key}.",
+            f"Я покажу стоимость и ссылку на сбор. После оплаты бронь подтвердит администратор.\n\n"
+            f"Можно записаться зрителем бесплатно: выбери окно и введи госномер. "
+            f"До {SPECTATOR_CAPACITY} машин зрителей на окно.\n\nВремя: {self.settings.timezone.key}.",
             reply_markup=self.main_keyboard(update.effective_user.id),
         )
 
@@ -101,7 +103,11 @@ class TrackBot:
                 "Стоимость брони равна этой цене, умноженной на длительность. "
                 "После создания заявки оплати по ссылке окна и нажми «Я оплатил». "
                 "Бронь подтвердит администратор после проверки оплаты. "
-                "Отменить свою бронь можно до начала сеанса.")
+                "Отменить свою бронь можно до начала сеанса.\n\n"
+                f"Зрители записываются бесплатно на всё окно: нужен только госномер. "
+                f"Лимит — {SPECTATOR_CAPACITY} машин зрителей на окно, отдельно от участников. "
+                "Запись подтверждается сразу, отменить её можно до начала окна. "
+                "Список доступен в /my → «Мои записи зрителем».")
         if self.is_admin(update.effective_user.id):
             text += "\n\n/admin — управление\n/addslot — добавить дату, время, цену и места\n/slots — окна записи"
         await update.message.reply_text(text)
@@ -116,7 +122,7 @@ class TrackBot:
 
     async def book_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.pop("flow", None)
-        await self.show_dates(update.message, 0)
+        await self.show_booking_types(update.message)
 
     async def my_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.pop("flow", None)
@@ -168,13 +174,38 @@ class TrackBot:
         context.user_data.pop("flow", None)
         await self.show_windows(update.message, 0)
 
-    async def show_dates(self, message: Message, page: int, *, public: bool = False) -> None:
+    async def show_booking_types(self, message: Message) -> None:
+        await message.reply_text(
+            f"Как хочешь посетить трек?\n\nУчастник — платная бронь по часам.\n"
+            f"Зритель — бесплатно на всё окно, нужен только госномер. "
+            f"До {SPECTATOR_CAPACITY} машин зрителей на окно.",
+            reply_markup=Keyboard([
+                [Button("Участник", callback_data="book:0"), Button("Зритель", callback_data="spectators:0")],
+                [Button("В меню", callback_data="home")],
+            ]),
+        )
+
+    def spectator_window_text(self, window: Availability) -> str:
+        return (f"{self.local(window.starts_at)} — {self.local(window.ends_at, '%H:%M')} · бесплатно · "
+                f"мест для машин зрителей: {self.store.spectator_remaining(window.id)} из {SPECTATOR_CAPACITY}")
+
+    def spectator_text(self, booking: SpectatorBooking, *, admin: bool = False) -> str:
+        status = "подтверждена" if booking.status == "active" else "отменена"
+        text = (f"Запись зрителя #{booking.id} · окно #{booking.window_id}\nСтатус: {status}\n"
+                f"{self.local(booking.starts_at)} — {self.local(booking.ends_at)}\n"
+                f"Авто: {booking.car_plate}\nБесплатно — оплата не требуется.")
+        if admin:
+            username = f" (@{booking.username})" if booking.username else ""
+            text += f"\nЗритель: {booking.full_name}{username}\nTelegram ID: {booking.user_id}"
+        return text
+
+    async def show_dates(self, message: Message, page: int, *, public: bool = False, spectator: bool = False) -> None:
         now = self.service.now()
-        prefix = "schedule" if public else "book"
-        day_prefix = "schedule_day" if public else "day"
+        prefix = "schedule" if public else "spectators" if spectator else "book"
+        day_prefix = "schedule_day" if public else "spectator_day" if spectator else "day"
         days = sorted({self.local(window.starts_at, "%Y-%m-%d")
                        for window in self.store.windows(int(now.timestamp()), include_closed=public)
-                       if public or self.service.starts(window)})
+                       if public or (self.service.spectator_available(window) if spectator else self.service.starts(window))})
         buttons = [Button(datetime.fromisoformat(day).strftime("%d.%m.%Y"), callback_data=f"{day_prefix}:{day}")
                    for day in days[page * 10:(page + 1) * 10]]
         rows = grid(buttons)
@@ -185,22 +216,29 @@ class TrackBot:
             navigation.append(Button("Дальше →", callback_data=f"{prefix}:{page + 1}"))
         if navigation:
             rows.append(navigation)
+        if not public:
+            rows.append([Button("Выбрать тип участия", callback_data="book:start")])
         rows.append([Button("В меню", callback_data="home")])
         text = "Выбери дату:" if buttons else (
             "Расписание пока не опубликовано." if public else
             "Свободных дат пока нет. Администратор добавит время для записи."
         )
+        if spectator:
+            text = "Запись зрителем — бесплатно.\n" + text
         await message.reply_text(text, reply_markup=Keyboard(rows))
 
-    async def show_day(self, message: Message, day: date, *, public: bool = False) -> None:
+    async def show_day(self, message: Message, day: date, *, public: bool = False, spectator: bool = False) -> None:
         windows = [window for window in self.store.windows(int(self.service.now().timestamp()), include_closed=public)
                    if self.local(window.starts_at, "%Y-%m-%d") == day.isoformat()
-                   and (public or self.service.starts(window))]
-        rows = [[Button(self.window_text(window) + (" · запись закрыта" if window.status == "closed" else ""),
-                        callback_data=f"participants:{window.id}:0" if public else f"window:{window.id}")]
+                   and (public or (self.service.spectator_available(window) if spectator else self.service.starts(window)))]
+        rows = [[Button((self.spectator_window_text(window) if spectator else self.window_text(window))
+                        + (" · запись закрыта" if window.status == "closed" else ""),
+                        callback_data=f"participants:{window.id}:0" if public else
+                        f"spectator_window:{window.id}" if spectator else f"window:{window.id}")]
                 for window in windows]
-        rows.append([Button("Выбрать другую дату", callback_data="schedule:0" if public else "book:0")])
-        await message.reply_text("Выбери окно и тариф:" if windows else "На эту дату свободного времени уже нет.",
+        rows.append([Button("Выбрать другую дату", callback_data="schedule:0" if public else "spectators:0" if spectator else "book:0")])
+        title = "Выбери окно для бесплатной записи зрителем:" if spectator else "Выбери окно и тариф:"
+        await message.reply_text(title if windows else "На эту дату свободного времени уже нет.",
                                  reply_markup=Keyboard(rows))
 
     async def show_starts(self, message: Message, window_id: int) -> None:
@@ -233,6 +271,11 @@ class TrackBot:
                 + "\nМеста ожидающих оплаты и проверки заявок также зарезервированы."
                 + "\n\nПодтверждённые участники (ник, часы и время):\n\n"
                 + ("\n\n".join(self.participant_text(person) for person in people[:PAGE_SIZE]) or "Подтверждённых броней на этой странице нет."))
+        spectators = self.store.spectators(window_id)
+        spectator_names = [f"@{person.username}" if person.username else " ".join(person.full_name.split())[:80]
+                           for person in spectators]
+        text += (f"\n\nЗрители: {len(spectators)} из {SPECTATOR_CAPACITY} машин (бесплатно).\n"
+                 + ("\n".join(spectator_names) or "Записей зрителей пока нет."))
         rows = []
         navigation = []
         if page:
@@ -243,6 +286,8 @@ class TrackBot:
             rows.append(navigation)
         if window.status == "open" and any(hour.remaining > 0 for hour in hours):
             rows.append([Button("Забронировать место", callback_data=f"window:{window_id}")])
+        if self.service.spectator_available(window):
+            rows.append([Button("Зритель", callback_data=f"spectator_window:{window_id}")])
         rows.append([Button("Обновить", callback_data=f"participants:{window_id}:{page}")])
         rows.append([Button("К датам", callback_data="schedule:0")])
         await message.reply_text(text, reply_markup=Keyboard(rows))
@@ -315,15 +360,41 @@ class TrackBot:
             navigation.append(Button("Дальше →", callback_data=f"{prefix}:{page + 1}"))
         if navigation:
             rows.append(navigation)
+        if not admin:
+            rows.append([Button("Мои записи зрителем", callback_data="spectator_my:0")])
         rows.append([Button("В меню", callback_data="admin:menu" if admin else "home")])
         text = "\n\n".join(self.booking_text(booking, admin=admin) for booking in bookings[:PAGE_SIZE])
         await message.reply_text(text or "Предстоящих броней нет.", reply_markup=Keyboard(rows))
+
+    async def show_spectators(self, message: Message, user_id: int, page: int, *, admin: bool = False) -> None:
+        now = int(self.service.now().timestamp())
+        bookings = self.store.upcoming_spectators(now, user_id=None if admin else user_id,
+                                                   limit=PAGE_SIZE + 1, offset=page * PAGE_SIZE)
+        prefix = "admin:spectators" if admin else "spectator_my"
+        rows = []
+        if not admin:
+            rows.extend([[Button(f"Отменить запись зрителя #{booking.id}",
+                                 callback_data=f"spectator_cancelask:{booking.id}")]
+                         for booking in bookings[:PAGE_SIZE] if booking.starts_at > now])
+        navigation = []
+        if page:
+            navigation.append(Button("← Назад", callback_data=f"{prefix}:{page - 1}"))
+        if len(bookings) > PAGE_SIZE:
+            navigation.append(Button("Дальше →", callback_data=f"{prefix}:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        if not admin:
+            rows.append([Button("Мои брони участников", callback_data="my:0")])
+        rows.append([Button("В меню", callback_data="admin:menu" if admin else "home")])
+        text = "\n\n".join(self.spectator_text(booking, admin=admin) for booking in bookings[:PAGE_SIZE])
+        await message.reply_text(text or "Предстоящих записей зрителей нет.", reply_markup=Keyboard(rows))
 
     async def show_admin(self, message: Message) -> None:
         await message.reply_text("Управление гоночным треком", reply_markup=Keyboard([
             [Button("Добавить окно записи", callback_data="admin:add")],
             [Button("Окна записи", callback_data="admin:slots:0")],
             [Button("Все брони", callback_data="admin:bookings:0")],
+            [Button("Зрители", callback_data="admin:spectators:0")],
             [Button("Заявки и проверка оплаты", callback_data="admin:pending:0")],
             [Button("Изменить правила", callback_data="admin:rules")],
             [Button("Изменить схему проезда", callback_data="admin:directions")],
@@ -438,6 +509,22 @@ class TrackBot:
                         reply_markup=Keyboard([[Button("Создать заявку", callback_data=f"confirm:{flow['nonce']}")],
                                                [Button("Отмена", callback_data="home")]]),
                     )
+                case "spectator_plate":
+                    user = update.effective_user
+                    booking = self.service.spectate(
+                        window_id=flow["window_id"], user_id=user.id, full_name=user.full_name,
+                        username=user.username, car_plate=text, request_key=f"{user.id}:{flow['nonce']}",
+                    )
+                    context.user_data.pop("flow", None)
+                    try:
+                        await update.message.reply_text("Ты записан зрителем!\n\n" + self.spectator_text(booking),
+                                                       reply_markup=Keyboard([
+                                                           [Button("Мои записи зрителем", callback_data="spectator_my:0")],
+                                                           [Button("Отменить запись", callback_data=f"spectator_cancelask:{booking.id}")],
+                                                           [Button("В меню", callback_data="home")],
+                                                       ]))
+                    finally:
+                        await self.notify_spectator_admins(context, "Новая запись зрителя", booking)
                 case _:
                     await update.message.reply_text("Используй кнопки подтверждения или /cancel.")
         except BookingError as error:
@@ -465,6 +552,48 @@ class TrackBot:
                 await self.show_rules(message)
             elif data == "directions":
                 await self.show_directions(message)
+            elif data == "book:start":
+                context.user_data.pop("flow", None)
+                await self.show_booking_types(message)
+            elif data.startswith("spectators:"):
+                context.user_data.pop("flow", None)
+                await self.show_dates(message, max(0, int(data.split(":")[1])), spectator=True)
+            elif data.startswith("spectator_day:"):
+                context.user_data.pop("flow", None)
+                await self.show_day(message, date.fromisoformat(data.split(":")[1]), spectator=True)
+            elif data.startswith("spectator_window:"):
+                context.user_data.pop("flow", None)
+                window = self.service.window(int(data.split(":")[1]))
+                if not self.service.spectator_available(window):
+                    raise BookingError("В этом окне запись зрителей уже недоступна. Выбери другое: /book.")
+                self.new_flow(context, "spectator_plate", window_id=window.id)
+                await message.reply_text(
+                    self.spectator_window_text(window) + "\n\nУкажи госномер автомобиля, например А123ВС77. "
+                    "Я сразу запишу одну машину зрителя на всё окно. Оплата не нужна.\n\n/cancel — прервать ввод.",
+                    reply_markup=Keyboard([[Button("Выбрать другое окно", callback_data="spectators:0")]]),
+                )
+            elif data.startswith("spectator_my:"):
+                context.user_data.pop("flow", None)
+                await self.show_spectators(message, user.id, max(0, int(data.split(":")[1])))
+            elif data.startswith("spectator_cancelask:"):
+                context.user_data.pop("flow", None)
+                booking = self.store.get_owned_spectator(int(data.split(":")[1]), user.id)
+                if not booking or booking.status != "active":
+                    raise BookingError("Запись зрителя не найдена. Посмотри /my.")
+                if booking.starts_at <= int(self.service.now().timestamp()):
+                    raise BookingError("Окно уже началось. Для отмены свяжись с администратором.")
+                await message.reply_text("Отменить запись зрителя?\n\n" + self.spectator_text(booking),
+                                         reply_markup=Keyboard([
+                                             [Button("Да, отменить", callback_data=f"spectator_cancel:{booking.id}")],
+                                             [Button("Оставить запись", callback_data="spectator_my:0")],
+                                         ]))
+            elif data.startswith("spectator_cancel:"):
+                booking = self.store.cancel_spectator(int(data.split(":")[1]), user.id, int(self.service.now().timestamp()))
+                try:
+                    await message.reply_text(f"Запись зрителя #{booking.id} отменена.",
+                                             reply_markup=self.main_keyboard(user.id))
+                finally:
+                    await self.notify_spectator_admins(context, "Запись зрителя отменена", booking)
             elif data.startswith("book:"):
                 context.user_data.pop("flow", None)
                 await self.show_dates(message, max(0, int(data.split(":")[1])))
@@ -573,6 +702,8 @@ class TrackBot:
                 await self.begin_window(message, context)
             case "bookings":
                 await self.show_bookings(message, user_id, max(0, int(parts[2])), admin=True)
+            case "spectators":
+                await self.show_spectators(message, user_id, max(0, int(parts[2])), admin=True)
             case "pending":
                 await self.show_bookings(message, user_id, max(0, int(parts[2])), admin=True, pending_only=True)
             case "payment":
@@ -638,6 +769,17 @@ class TrackBot:
                 await context.bot.send_message(admin_id, title + "\n\n" + self.booking_text(booking, admin=True), **kwargs)
             except TelegramError as error:
                 # Ошибка уведомления не отменяет уже сохранённую бронь.
+                logger.warning("Не доставлено уведомление администратору %s: %s", admin_id, type(error).__name__)
+
+    async def notify_spectator_admins(self, context: ContextTypes.DEFAULT_TYPE, title: str,
+                                     booking: SpectatorBooking) -> None:
+        for admin_id in self.settings.admin_ids:
+            try:
+                await context.bot.send_message(admin_id, title + "\n\n" + self.spectator_text(booking, admin=True),
+                                               reply_markup=Keyboard([
+                                                   [Button("Зрители", callback_data="admin:spectators:0")],
+                                               ]))
+            except TelegramError as error:
                 logger.warning("Не доставлено уведомление администратору %s: %s", admin_id, type(error).__name__)
 
     async def notify_user(self, context: ContextTypes.DEFAULT_TYPE, booking: Booking) -> None:
