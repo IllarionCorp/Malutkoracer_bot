@@ -289,7 +289,10 @@ class TrackBot:
         if booking.status in RESERVED_STATUSES and booking.starts_at > int(self.service.now().timestamp()):
             rows.append([Button("Отменить заявку", callback_data=f"cancelask:{booking.id}")])
         rows.append([Button("Мои брони", callback_data="my:0")])
-        await message.reply_text(self.booking_text(booking) + "\n\n" + instructions, reply_markup=Keyboard(rows))
+        text = self.booking_text(booking) + "\n\n" + instructions
+        if booking.payment_url:
+            text += f"\n\nСсылка на сбор:\n{booking.payment_url}"
+        await message.reply_text(text, reply_markup=Keyboard(rows))
 
     async def show_bookings(self, message: Message, user_id: int, page: int, *, admin: bool = False,
                             pending_only: bool = False) -> None:
