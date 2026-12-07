@@ -125,9 +125,42 @@ class HandlerTests(BookingFixture, unittest.IsolatedAsyncioTestCase):
         await self.text("0")
         self.assertEqual(self.context.user_data["flow"]["stage"], "admin_capacity")
         await self.text("3")
+        confirmation = self.message.reply_text.call_args.args[0]
+        self.assertIn("Общая цена часа: 2 500 ₽", confirmation)
+        self.assertIn("Максимум машин: 3", confirmation)
+        self.assertIn("С человека: 833,34 ₽/ч", confirmation)
+        self.assertIn("округлена вверх до копейки", confirmation)
         nonce = self.context.user_data["flow"]["nonce"]
         await self.click(f"admin:save:{nonce}")
-        self.assertEqual(self.store.windows(int(self.now.timestamp()))[0].capacity, 3)
+        window = self.store.windows(int(self.now.timestamp()))[0]
+        self.assertEqual(window.capacity, 3)
+        self.assertEqual(window.total_hourly_price, 250_000)
+        self.assertEqual(window.hourly_price, 83_334)
+
+    async def test_admin_total_is_split_and_user_sees_own_booking_price(self):
+        self.user.id = 1
+        await self.click("admin:add")
+        await self.text("10.05.2030")
+        await self.text("10:00-20:00")
+        self.assertIn("общую цену часа", self.message.reply_text.call_args.args[0])
+        await self.text("12000")
+        await self.text("6")
+        self.assertIn("С человека: 2 000 ₽/ч", self.message.reply_text.call_args.args[0])
+        nonce = self.context.user_data["flow"]["nonce"]
+        await self.click(f"admin:save:{nonce}")
+        window = self.store.windows(int(self.now.timestamp()))[0]
+
+        self.user.id = 20
+        await self.click(f"window:{window.id}")
+        self.assertIn("2 000 ₽/ч с человека", self.message.reply_text.call_args.args[0])
+        await self.click(f"hours:{window.id}:{self.timestamp(10)}:3")
+        await self.text("а123вс77")
+        self.assertIn("Итого: 6 000 ₽", self.message.reply_text.call_args.args[0])
+        nonce = self.context.user_data["flow"]["nonce"]
+        await self.click(f"confirm:{nonce}")
+        booking = self.store.upcoming(int(self.now.timestamp()))[0]
+        self.assertEqual(booking.hourly_price, 200_000)
+        self.assertEqual(booking.total_price, 600_000)
 
     async def test_public_view_shows_places_nickname_and_hours(self):
         window = self.window(end=14, capacity=3)

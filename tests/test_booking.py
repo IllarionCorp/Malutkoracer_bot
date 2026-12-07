@@ -72,6 +72,12 @@ class BookingFixture:
         return self.store.add_window(starts_at=self.timestamp(start), ends_at=self.timestamp(end),
                                      hourly_price=price, admin_id=1, now=int(self.now.timestamp()), capacity=capacity)
 
+    def shared_window(self, total_price: int = 1_200_000, capacity: int = 6):
+        return self.store.add_window(
+            starts_at=self.timestamp(10), ends_at=self.timestamp(20), total_hourly_price=total_price,
+            capacity=capacity, admin_id=1, now=int(self.now.timestamp()),
+        )
+
     def book(self, window_id: int, *, hour: int = 10, hours: int = 1, user_id: int = 20,
              key: str = "test", total: int | None = None, username: str | None = "driver", full_name: str = "Пилот"):
         window = self.store.get_window(window_id)
@@ -83,6 +89,45 @@ class BookingFixture:
 
 
 class BookingTests(BookingFixture, unittest.TestCase):
+    def test_shared_hourly_price_is_saved_and_used_for_bookings(self):
+        window = self.shared_window()
+        self.assertEqual(window.total_hourly_price, 1_200_000)
+        self.assertEqual(window.hourly_price, 200_000)
+        first = self.book(window.id, hours=3)
+        self.assertEqual(first.total_price, 600_000)
+        second = self.book(window.id, user_id=21, key="second")
+        self.assertEqual(second.hourly_price, first.hourly_price)
+        self.assertEqual(second.total_price, 200_000)
+        self.store.initialize()
+        self.assertEqual(self.store.get_window(window.id), window)
+        self.assertEqual(self.store.get_owned(first.id, first.user_id), first)
+
+    def test_shared_hourly_price_rounding_is_used_for_whole_booking(self):
+        window = self.shared_window(total_price=1_000_000, capacity=3)
+        booking = self.book(window.id, hours=2)
+        self.assertEqual(window.hourly_price, 333_334)
+        self.assertEqual(booking.hourly_price, 333_334)
+        self.assertEqual(booking.total_price, 666_668)
+
+    def test_existing_postgresql_windows_keep_their_per_person_price(self):
+        window = self.window(capacity=3)
+        booking = self.book(window.id, hours=3)
+        with self.store.connect() as connection:
+            connection.execute("ALTER TABLE availability DROP COLUMN total_hourly_price")
+        self.store.initialize()
+        self.store.initialize()
+        self.assertEqual(self.store.get_window(window.id), window)
+        self.assertIsNone(self.store.get_window(window.id).total_hourly_price)
+        self.assertEqual(self.store.get_owned(booking.id, booking.user_id), booking)
+        self.assertEqual(self.book(window.id, hour=14, key="after_upgrade").hourly_price, 250_050)
+
+    def test_conflicting_shared_and_per_person_prices_are_rejected(self):
+        with self.assertRaises(BookingError):
+            self.store.add_window(
+                starts_at=self.timestamp(10), ends_at=self.timestamp(20), hourly_price=200_000,
+                total_hourly_price=1_200_000, capacity=6, admin_id=1, now=int(self.now.timestamp()),
+            )
+
     def test_multihour_total_and_persistence(self):
         window = self.window()
         booking = self.book(window.id, hours=3)
@@ -401,7 +446,7 @@ class BookingTests(BookingFixture, unittest.TestCase):
         self.assertEqual(self.store.track_info().directions_url, "https://yandex.ru/maps/-/test")
 
     def test_migration_preserves_capacity_cancelled_bookings_and_track_info(self):
-        window = self.window(capacity=3)
+        window = self.shared_window(capacity=3)
         booking = self.book(window.id)
         cancelled = self.store.cancel(booking.id, booking.user_id, int(self.now.timestamp()))
         self.store.set_rules("Тестовые правила")
@@ -416,6 +461,18 @@ class BookingTests(BookingFixture, unittest.TestCase):
         self.assertEqual(migrated.get_owned(booking.id, booking.user_id), cancelled)
         self.assertEqual(migrated.track_info(), self.store.track_info())
         self.assertEqual(path.read_bytes(), original)
+
+    def test_sqlite_without_total_price_keeps_legacy_tariffs(self):
+        window = self.window(capacity=3)
+        booking = self.book(window.id, hours=2)
+        path = self.export_sqlite()
+        with closing(sqlite3.connect(path)) as source:
+            source.execute("ALTER TABLE availability DROP COLUMN total_hourly_price")
+            source.commit()
+        migrated = BookingStore(self.isolated_database_url())
+        migrate_sqlite(migrated, path)
+        self.assertEqual(migrated.get_window(window.id), window)
+        self.assertEqual(migrated.get_owned(booking.id, booking.user_id), booking)
 
     def test_failed_migration_rolls_back_and_can_be_retried(self):
         window = self.window()

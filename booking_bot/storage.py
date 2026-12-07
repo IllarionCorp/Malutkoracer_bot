@@ -6,6 +6,8 @@ import psycopg
 from psycopg import Connection, IsolationLevel
 from psycopg.rows import dict_row
 
+from .pricing import per_car_hourly_price
+
 
 class BookingError(Exception):
     """Ожидаемая ошибка, текст которой можно показать пользователю."""
@@ -16,9 +18,10 @@ class Availability:
     id: int
     starts_at: int
     ends_at: int
-    hourly_price: int  # Копейки: расчёт денег без float.
+    hourly_price: int  # Цена часа с человека в копейках.
     status: str
     capacity: int = 1
+    total_hourly_price: int | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "Availability":
@@ -84,6 +87,7 @@ class BookingStore:
                     starts_at BIGINT NOT NULL,
                     ends_at BIGINT NOT NULL CHECK (ends_at > starts_at),
                     hourly_price BIGINT NOT NULL CHECK (hourly_price > 0),
+                    total_hourly_price BIGINT CHECK (total_hourly_price > 0),
                     capacity INTEGER NOT NULL DEFAULT 1 CHECK (capacity BETWEEN 1 AND 1000),
                     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
                     created_by BIGINT NOT NULL,
@@ -116,6 +120,8 @@ class BookingStore:
                     directions_url TEXT NOT NULL DEFAULT ''
                 );
                 INSERT INTO track_info (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+                ALTER TABLE availability ADD COLUMN IF NOT EXISTS total_hourly_price
+                    BIGINT CHECK (total_hourly_price > 0);
             """)
 
     def track_info(self) -> TrackInfo:
@@ -148,12 +154,23 @@ class BookingStore:
             peak = max(peak, occupied)
         return max(0, capacity - peak)
 
-    def add_window(self, *, starts_at: int, ends_at: int, hourly_price: int, admin_id: int, now: int,
-                   capacity: int = 1) -> Availability:
-        if starts_at <= now or ends_at - starts_at < 3600 or hourly_price <= 0:
+    def add_window(self, *, starts_at: int, ends_at: int, admin_id: int, now: int,
+                   capacity: int = 1, total_hourly_price: int | None = None,
+                   hourly_price: int | None = None) -> Availability:
+        """Создаёт окно по общей цене; hourly_price поддерживает прежний тариф с человека."""
+        if starts_at <= now or ends_at - starts_at < 3600:
             raise BookingError("Укажи будущее окно не короче часа и положительную цену.")
-        if not isinstance(capacity, int) or not 1 <= capacity <= 1000:
+        if type(capacity) is not int or not 1 <= capacity <= 1000:
             raise BookingError("Количество мест должно быть целым числом от 1 до 1000.")
+        if total_hourly_price is not None:
+            if hourly_price is not None:
+                raise BookingError("Укажи общую цену часа; цену с человека бот рассчитает сам.")
+            try:
+                hourly_price = per_car_hourly_price(total_hourly_price, capacity)
+            except ValueError as error:
+                raise BookingError(str(error)) from None
+        elif type(hourly_price) is not int or hourly_price <= 0:
+            raise BookingError("Укажи положительную общую цену часа.")
         with self.connect() as connection:
             self._lock(connection)
             overlap = connection.execute(
@@ -163,9 +180,10 @@ class BookingStore:
             if overlap:
                 raise BookingError("На это время уже есть окно. Посмотри /slots или выбери другое время.")
             row = connection.execute(
-                """INSERT INTO availability (starts_at, ends_at, hourly_price, created_by, created_at, capacity)
-                   VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
-                (starts_at, ends_at, hourly_price, admin_id, now, capacity),
+                """INSERT INTO availability
+                   (starts_at, ends_at, hourly_price, created_by, created_at, capacity, total_hourly_price)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+                (starts_at, ends_at, hourly_price, admin_id, now, capacity, total_hourly_price),
             ).fetchone()
             return Availability.from_row(row)
 
