@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 import sqlite3
@@ -70,22 +71,28 @@ class BookingFixture:
 
     def window(self, start: int = 10, end: int = 20, price: int = 250_050, *, capacity: int = 1):
         return self.store.add_window(starts_at=self.timestamp(start), ends_at=self.timestamp(end),
-                                     hourly_price=price, admin_id=1, now=int(self.now.timestamp()), capacity=capacity)
+                                     hourly_price=price, admin_id=1, now=int(self.now.timestamp()), capacity=capacity,
+                                     payment_url="https://example.com/collection")
 
     def shared_window(self, total_price: int = 1_200_000, capacity: int = 6):
         return self.store.add_window(
             starts_at=self.timestamp(10), ends_at=self.timestamp(20), total_hourly_price=total_price,
-            capacity=capacity, admin_id=1, now=int(self.now.timestamp()),
+            capacity=capacity, admin_id=1, now=int(self.now.timestamp()), payment_url="https://example.com/collection",
         )
 
     def book(self, window_id: int, *, hour: int = 10, hours: int = 1, user_id: int = 20,
-             key: str = "test", total: int | None = None, username: str | None = "driver", full_name: str = "Пилот"):
+             key: str = "test", total: int | None = None, username: str | None = "driver", full_name: str = "Пилот",
+             approved: bool = True):
         window = self.store.get_window(window_id)
-        return self.service.book(
+        booking = self.service.book(
             window_id=window_id, starts_at=self.timestamp(hour), hours=hours, user_id=user_id,
             full_name=full_name, username=username, car_plate="а 123 вс-77",
             expected_price=window.hourly_price * hours if total is None else total, request_key=key,
         )
+        if approved and booking.status in {"pending_payment", "pending_confirmation"}:
+            self.store.mark_paid(booking.id, user_id, int(self.now.timestamp()))
+            booking, _ = self.store.review(booking.id, 1, int(self.now.timestamp()), approve=True)
+        return booking
 
 
 class BookingTests(BookingFixture, unittest.TestCase):
@@ -289,7 +296,7 @@ class BookingTests(BookingFixture, unittest.TestCase):
     def test_windows_allow_half_hour_start(self):
         start, end = self.service.parse_times(self.now.date(), "10:30-15:30")
         window = self.store.add_window(starts_at=start, ends_at=end, hourly_price=100_000,
-                                      admin_id=1, now=int(self.now.timestamp()))
+                                      admin_id=1, now=int(self.now.timestamp()), payment_url="https://example.com/collection")
         self.assertEqual(self.service.starts(window)[0], self.timestamp(10, 30))
         self.assertEqual(self.service.durations(window.id, start), [1, 2, 3, 4, 5])
 
@@ -379,7 +386,9 @@ class BookingTests(BookingFixture, unittest.TestCase):
                 status TEXT NOT NULL, request_key TEXT NOT NULL, created_at INTEGER NOT NULL,
                 cancelled_at INTEGER
             )""")
-            booking_row = source.execute("SELECT * FROM bookings").fetchone()
+            booking_row = source.execute("""SELECT id, window_id, user_id, full_name, username, car_plate,
+                starts_at, ends_at, hours, hourly_price, total_price, status, request_key, created_at,
+                cancelled_at FROM bookings""").fetchone()
             placeholders = ", ".join("?" for _ in booking_row)
             target.execute(f"INSERT INTO bookings VALUES ({placeholders})", tuple(booking_row.values()))
             target.commit()
@@ -389,13 +398,14 @@ class BookingTests(BookingFixture, unittest.TestCase):
         migrated.initialize()
         migrated.initialize()
         self.assertEqual(migrated.get_window(window.id).capacity, 1)
-        self.assertEqual(migrated.get_owned(booking.id, booking.user_id), booking)
+        self.assertEqual(migrated.get_owned(booking.id, booking.user_id), replace(booking, payment_url=""))
         with self.assertRaisesRegex(ValueError, "пустую PostgreSQL"):
             migrate_sqlite(migrated, legacy_path)
         self.assertTrue(migrated.close_window(window.id))
         new_window = migrated.add_window(
             starts_at=window.starts_at, ends_at=window.ends_at, hourly_price=window.hourly_price,
             admin_id=1, now=int(self.now.timestamp()),
+            payment_url="https://example.com/collection",
         )
         self.assertGreater(new_window.id, window.id)
         new_booking = migrated.create(
