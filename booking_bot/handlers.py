@@ -7,6 +7,7 @@ from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .config import Settings
+from .payments import PENDING_STATUSES, RESERVED_STATUSES, STATUS_LABELS, normalize_payment_url
 from .pricing import per_car_hourly_price
 from .service import BookingService, money, normalize_map_url, normalize_plate, parse_price
 from .storage import Availability, Booking, BookingError, Participant
@@ -38,6 +39,8 @@ class TrackBot:
                 f"{money(window.hourly_price)}/ч с человека · мест: {window.capacity}")
         if admin and window.total_hourly_price is not None:
             text += f"\nОбщая цена часа: {money(window.total_hourly_price)}"
+        if admin:
+            text += "\nСсылка на сбор: " + ("добавлена" if window.payment_url else "нужно добавить")
         return text
 
     def participant_text(self, participant: Participant) -> str:
@@ -49,6 +52,7 @@ class TrackBot:
     def booking_text(self, booking: Booking, *, admin: bool = False) -> str:
         text = (
             f"Бронь #{booking.id}\n"
+            f"Статус: {STATUS_LABELS[booking.status]}\n"
             f"{self.local(booking.starts_at)} — {self.local(booking.ends_at)}\n"
             f"Авто: {booking.car_plate}\n"
             f"{booking.hours} ч × {money(booking.hourly_price)} = {money(booking.total_price)}"
@@ -84,7 +88,7 @@ class TrackBot:
         context.user_data.pop("flow", None)
         await update.message.reply_text(
             f"{self.settings.track_name}\n\nВыбери свободное время, количество часов и укажи госномер. "
-            f"Перед подтверждением я покажу полную стоимость.\n\nВремя: {self.settings.timezone.key}.",
+            f"Я покажу стоимость и ссылку на сбор. После оплаты бронь подтвердит администратор.\n\nВремя: {self.settings.timezone.key}.",
             reply_markup=self.main_keyboard(update.effective_user.id),
         )
 
@@ -95,6 +99,8 @@ class TrackBot:
                 "/id — мой Telegram ID\n\nБронь оформляется на целое число часов. "
                 "Цена часа с человека рассчитана из общей цены часа и максимума машин. "
                 "Стоимость брони равна этой цене, умноженной на длительность. "
+                "После создания заявки оплати по ссылке окна и нажми «Я оплатил». "
+                "Бронь подтвердит администратор после проверки оплаты. "
                 "Отменить свою бронь можно до начала сеанса.")
         if self.is_admin(update.effective_user.id):
             text += "\n\n/admin — управление\n/addslot — добавить дату, время, цену и места\n/slots — окна записи"
@@ -199,6 +205,8 @@ class TrackBot:
 
     async def show_starts(self, message: Message, window_id: int) -> None:
         window = self.service.window(window_id)
+        if not window.payment_url:
+            raise BookingError("Администратор ещё не добавил ссылку на сбор для этого окна. Попробуй позже.")
         rows = grid([Button(f"{self.local(hour.starts_at, '%H:%M')} · мест: {hour.remaining}",
                             callback_data=f"start:{window_id}:{hour.starts_at}")
                      for hour in self.service.hour_availability(window) if hour.remaining > 0], 2)
@@ -222,8 +230,9 @@ class TrackBot:
         text = (f"{self.window_text(window)}\nВремя: {self.settings.timezone.key}.\n\n"
                 + ("Запись закрыта. Новые брони не принимаются.\n\n" if window.status == "closed" else "")
                 + "Свободные места по часам:\n" + ("\n".join(availability) or "Времени для новых броней уже нет.")
-                + "\n\nКто забронировал (ник, часы и время):\n\n"
-                + ("\n\n".join(self.participant_text(person) for person in people[:PAGE_SIZE]) or "Броней на этой странице нет."))
+                + "\nМеста ожидающих оплаты и проверки заявок также зарезервированы."
+                + "\n\nПодтверждённые участники (ник, часы и время):\n\n"
+                + ("\n\n".join(self.participant_text(person) for person in people[:PAGE_SIZE]) or "Подтверждённых броней на этой странице нет."))
         rows = []
         navigation = []
         if page:
@@ -250,14 +259,52 @@ class TrackBot:
         await message.reply_text(f"Начало: {self.local(starts_at)}\nЦена часа с человека: {money(window.hourly_price)}\n\nСколько часов нужно?",
                                  reply_markup=Keyboard(rows))
 
-    async def show_bookings(self, message: Message, user_id: int, page: int, *, admin: bool = False) -> None:
-        bookings = self.store.upcoming(int(self.service.now().timestamp()), user_id=None if admin else user_id,
-                                       limit=PAGE_SIZE + 1, offset=page * PAGE_SIZE)
-        prefix = "admin:bookings" if admin else "my"
+    def review_buttons(self, booking: Booking) -> list[list[Button]]:
         rows = []
-        if not admin:
-            rows.extend([[Button(f"Отменить #{booking.id}", callback_data=f"cancelask:{booking.id}")]
-                         for booking in bookings[:PAGE_SIZE] if booking.starts_at > int(self.service.now().timestamp())])
+        if booking.status in PENDING_STATUSES and booking.payment_url:
+            rows.append([Button(f"Открыть сбор для заявки #{booking.id}", url=booking.payment_url)])
+        if booking.status == "pending_confirmation":
+            rows.append([Button(f"Подтвердить оплату #{booking.id}", callback_data=f"admin:approve:{booking.id}")])
+        if booking.status in PENDING_STATUSES:
+            rows.append([Button(f"Отклонить заявку #{booking.id}", callback_data=f"admin:rejectask:{booking.id}")])
+        return rows
+
+    def payment_buttons(self, booking: Booking) -> list[list[Button]]:
+        if booking.status != "pending_payment":
+            return []
+        return [
+            [Button(f"Оплатить бронь #{booking.id}", url=booking.payment_url)],
+            [Button(f"Я оплатил #{booking.id}", callback_data=f"paid:{booking.id}")],
+        ]
+
+    async def show_payment(self, message: Message, booking: Booking) -> None:
+        if booking.status == "pending_payment":
+            instructions = ("Место зарезервировано. Перейди по ссылке на сбор, оплати указанную сумму "
+                            "и нажми «Я оплатил». Окончательно бронь подтвердит администратор.")
+        elif booking.status == "pending_confirmation":
+            instructions = "Ты сообщил об оплате. Ожидай проверки и подтверждения от администратора."
+        else:
+            instructions = "Бронь подтверждена администратором."
+        rows = self.payment_buttons(booking)
+        if booking.status in RESERVED_STATUSES and booking.starts_at > int(self.service.now().timestamp()):
+            rows.append([Button("Отменить заявку", callback_data=f"cancelask:{booking.id}")])
+        rows.append([Button("Мои брони", callback_data="my:0")])
+        await message.reply_text(self.booking_text(booking) + "\n\n" + instructions, reply_markup=Keyboard(rows))
+
+    async def show_bookings(self, message: Message, user_id: int, page: int, *, admin: bool = False,
+                            pending_only: bool = False) -> None:
+        bookings = self.store.upcoming(int(self.service.now().timestamp()), user_id=None if admin else user_id,
+                                       limit=PAGE_SIZE + 1, offset=page * PAGE_SIZE, pending_only=pending_only,
+                                       include_rejected=not admin)
+        prefix = ("admin:pending" if pending_only else "admin:bookings") if admin else "my"
+        rows = []
+        for booking in bookings[:PAGE_SIZE]:
+            if admin:
+                rows.extend(self.review_buttons(booking))
+            else:
+                rows.extend(self.payment_buttons(booking))
+                if booking.status in RESERVED_STATUSES and booking.starts_at > int(self.service.now().timestamp()):
+                    rows.append([Button(f"Отменить #{booking.id}", callback_data=f"cancelask:{booking.id}")])
         navigation = []
         if page:
             navigation.append(Button("← Назад", callback_data=f"{prefix}:{page - 1}"))
@@ -274,6 +321,7 @@ class TrackBot:
             [Button("Добавить окно записи", callback_data="admin:add")],
             [Button("Окна записи", callback_data="admin:slots:0")],
             [Button("Все брони", callback_data="admin:bookings:0")],
+            [Button("Заявки и проверка оплаты", callback_data="admin:pending:0")],
             [Button("Изменить правила", callback_data="admin:rules")],
             [Button("Изменить схему проезда", callback_data="admin:directions")],
             [Button("В главное меню", callback_data="home")],
@@ -290,6 +338,8 @@ class TrackBot:
         text = "\n\n".join(f"Окно #{window.id}\n{self.window_text(window, admin=True)}" for window in shown)
         rows = [[Button(f"Закрыть запись в окно #{window.id}", callback_data=f"admin:closeask:{window.id}")]
                 for window in shown]
+        rows.extend([[Button(f"Ссылка на сбор для окна #{window.id}", callback_data=f"admin:payment:{window.id}")]
+                     for window in shown])
         navigation = []
         if page:
             navigation.append(Button("← Назад", callback_data=f"admin:slots:{page - 1}"))
@@ -348,17 +398,30 @@ class TrackBot:
                         raise BookingError("Количество мест должно быть целым числом от 1 до 1000.")
                     flow["capacity"] = capacity
                     flow["hourly_price"] = per_car_hourly_price(flow["total_hourly_price"], capacity)
+                    flow["stage"] = "admin_payment_url"
+                    await update.message.reply_text("Отправь HTTPS-ссылку на сбор денег для этого окна записи.")
+                case "admin_payment_url":
+                    try:
+                        flow["payment_url"] = normalize_payment_url(text)
+                    except ValueError as error:
+                        raise BookingError(str(error)) from None
                     flow["stage"] = "admin_confirm"
                     rounding = ("\nЦена с человека округлена вверх до копейки."
-                                if flow["total_hourly_price"] % capacity else "")
+                                if flow["total_hourly_price"] % flow["capacity"] else "")
                     await update.message.reply_text(
                         f"Открыть запись?\n{self.local(flow['starts_at'])} — {self.local(flow['ends_at'])}\n"
                         f"Общая цена часа: {money(flow['total_hourly_price'])}\n"
-                        f"Максимум машин: {capacity}\n"
-                        f"С человека: {money(flow['hourly_price'])}/ч{rounding}",
+                        f"Максимум машин: {flow['capacity']}\n"
+                        f"С человека: {money(flow['hourly_price'])}/ч{rounding}\n"
+                        f"Ссылка на сбор: {flow['payment_url']}",
                         reply_markup=Keyboard([[Button("Открыть запись", callback_data=f"admin:save:{flow['nonce']}")],
                                                [Button("Отмена", callback_data="admin:menu")]]),
                     )
+                case "admin_window_payment":
+                    window = self.store.set_payment_url(flow["window_id"], text)
+                    context.user_data.pop("flow", None)
+                    await update.message.reply_text(f"Ссылка на сбор для окна #{window.id} сохранена.")
+                    await self.show_windows(update.message, 0)
                 case "booking_plate":
                     flow["car_plate"] = normalize_plate(text)
                     flow["stage"] = "booking_confirm"
@@ -367,8 +430,9 @@ class TrackBot:
                         f"{self.local(flow['starts_at'])} — {self.local(flow['starts_at'] + flow['hours'] * 3600)}\n"
                         f"Авто: {flow['car_plate']}\n"
                         f"{flow['hours']} ч × {money(flow['hourly_price'])}\n"
-                        f"Итого: {money(flow['total_price'])}\n\nБронь будет создана после подтверждения.",
-                        reply_markup=Keyboard([[Button("Подтвердить бронь", callback_data=f"confirm:{flow['nonce']}")],
+                        f"Итого: {money(flow['total_price'])}\n\n"
+                        "Создай заявку, затем оплати по ссылке на сбор. Бронь подтвердит администратор после проверки оплаты.",
+                        reply_markup=Keyboard([[Button("Создать заявку", callback_data=f"confirm:{flow['nonce']}")],
                                                [Button("Отмена", callback_data="home")]]),
                     )
                 case _:
@@ -427,6 +491,8 @@ class TrackBot:
                 if hours not in self.service.durations(window_id, starts_at):
                     raise BookingError("На выбранную длительность времени уже нет. Выбери другое: /book.")
                 window = self.service.window(window_id)
+                if not window.payment_url:
+                    raise BookingError("Администратор ещё не добавил ссылку на сбор для этого окна. Попробуй позже.")
                 self.new_flow(context, "booking_plate", window_id=window_id, starts_at=starts_at, hours=hours,
                               hourly_price=window.hourly_price, total_price=window.hourly_price * hours)
                 await message.reply_text("Укажи госномер автомобиля, например А123ВС77.\n\n/cancel — прервать ввод.")
@@ -441,17 +507,23 @@ class TrackBot:
                 )
                 context.user_data.pop("flow", None)
                 try:
-                    await message.reply_text("Бронь подтверждена!\n\n" + self.booking_text(booking),
-                                             reply_markup=self.main_keyboard(user.id))
+                    await self.show_payment(message, booking)
                 finally:
-                    await self.notify_admins(context, "Новая бронь", booking)
+                    await self.notify_admins(context, "Новая заявка — ожидает оплаты", booking)
+            elif data.startswith("paid:"):
+                booking, changed = self.store.mark_paid(int(data.split(":")[1]), user.id, int(self.service.now().timestamp()))
+                try:
+                    await self.show_payment(message, booking)
+                finally:
+                    if changed:
+                        await self.notify_admins(context, "Участник сообщил об оплате. Проверь сбор перед подтверждением.", booking)
             elif data.startswith("my:"):
                 context.user_data.pop("flow", None)
                 await self.show_bookings(message, user.id, max(0, int(data.split(":")[1])))
             elif data.startswith("cancelask:"):
                 context.user_data.pop("flow", None)
                 booking = self.store.get_owned(int(data.split(":")[1]), user.id)
-                if not booking or booking.status != "active":
+                if not booking or booking.status not in RESERVED_STATUSES:
                     raise BookingError("Бронь не найдена. Посмотри /my.")
                 await message.reply_text("Отменить эту бронь?\n\n" + self.booking_text(booking), reply_markup=Keyboard([
                     [Button("Да, отменить", callback_data=f"cancel:{booking.id}")],
@@ -498,6 +570,36 @@ class TrackBot:
                 await self.begin_window(message, context)
             case "bookings":
                 await self.show_bookings(message, user_id, max(0, int(parts[2])), admin=True)
+            case "pending":
+                await self.show_bookings(message, user_id, max(0, int(parts[2])), admin=True, pending_only=True)
+            case "payment":
+                window = self.store.get_window(int(parts[2]))
+                if not window:
+                    raise BookingError("Окно записи не найдено.")
+                self.new_flow(context, "admin_window_payment", window_id=window.id)
+                current = (f"Текущая ссылка: {window.payment_url}\n\n" if window.payment_url else "")
+                await message.reply_text(current + f"Отправь HTTPS-ссылку на сбор для окна #{window.id}.\n"
+                                         "Новая ссылка будет использоваться в новых заявках.\n/cancel — отмена.")
+            case "approve" | "reject":
+                booking, changed = self.store.review(int(parts[2]), user_id, int(self.service.now().timestamp()),
+                                                      approve=action == "approve")
+                text = ("Бронь подтверждена." if action == "approve" else "Заявка отклонена, место освобождено.")
+                if not changed:
+                    text = "Эта заявка уже рассмотрена."
+                try:
+                    await message.reply_text(text + "\n\n" + self.booking_text(booking, admin=True))
+                finally:
+                    if changed:
+                        await self.notify_user(context, booking)
+            case "rejectask":
+                booking = self.store.get_booking(int(parts[2]))
+                if not booking or booking.status not in PENDING_STATUSES:
+                    raise BookingError("Заявка уже рассмотрена или отменена.")
+                await message.reply_text("Отклонить заявку и освободить место?\n\n" + self.booking_text(booking, admin=True),
+                                         reply_markup=Keyboard([
+                                             [Button("Да, отклонить", callback_data=f"admin:reject:{booking.id}")],
+                                             [Button("К заявкам", callback_data="admin:pending:0")],
+                                         ]))
             case "slots":
                 await self.show_windows(message, max(0, int(parts[2])))
             case "save":
@@ -507,6 +609,7 @@ class TrackBot:
                 window = self.store.add_window(starts_at=flow["starts_at"], ends_at=flow["ends_at"],
                                                total_hourly_price=flow["total_hourly_price"], admin_id=user_id,
                                                capacity=flow["capacity"],
+                                               payment_url=flow["payment_url"],
                                                now=int(self.service.now().timestamp()))
                 context.user_data.pop("flow", None)
                 await message.reply_text(f"Запись открыта! Окно #{window.id}\n{self.window_text(window, admin=True)}")
@@ -527,10 +630,21 @@ class TrackBot:
     async def notify_admins(self, context: ContextTypes.DEFAULT_TYPE, title: str, booking: Booking) -> None:
         for admin_id in self.settings.admin_ids:
             try:
-                await context.bot.send_message(admin_id, title + "\n\n" + self.booking_text(booking, admin=True))
+                rows = self.review_buttons(booking)
+                kwargs = {"reply_markup": Keyboard(rows)} if rows else {}
+                await context.bot.send_message(admin_id, title + "\n\n" + self.booking_text(booking, admin=True), **kwargs)
             except TelegramError as error:
                 # Ошибка уведомления не отменяет уже сохранённую бронь.
                 logger.warning("Не доставлено уведомление администратору %s: %s", admin_id, type(error).__name__)
+
+    async def notify_user(self, context: ContextTypes.DEFAULT_TYPE, booking: Booking) -> None:
+        text = ("Бронь подтверждена администратором!" if booking.status == "active"
+                else "Администратор отклонил заявку. Если оплата уже прошла, свяжись с администратором по поводу возврата.")
+        try:
+            await context.bot.send_message(booking.user_id, text + "\n\n" + self.booking_text(booking),
+                                           reply_markup=self.main_keyboard(booking.user_id))
+        except TelegramError as error:
+            logger.warning("Не доставлен результат рассмотрения заявки %s: %s", booking.id, type(error).__name__)
 
     async def error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         # Не выводим Update и URL запросов: они могут содержать персональные данные и токен.

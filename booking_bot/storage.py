@@ -1,12 +1,14 @@
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
-import psycopg
-from psycopg import Connection, IsolationLevel
-from psycopg.rows import dict_row
+if TYPE_CHECKING:
+    from psycopg import Connection
 
 from .pricing import per_car_hourly_price
+from .payments import PENDING_STATUSES, RESERVED_STATUSES, normalize_payment_url
 
 
 class BookingError(Exception):
@@ -22,6 +24,7 @@ class Availability:
     status: str
     capacity: int = 1
     total_hourly_price: int | None = None
+    payment_url: str = ""
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "Availability":
@@ -42,6 +45,7 @@ class Booking:
     hourly_price: int
     total_price: int
     status: str
+    payment_url: str = ""
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "Booking":
@@ -69,6 +73,10 @@ class BookingStore:
 
     @contextmanager
     def connect(self) -> Iterator[Connection]:
+        import psycopg
+        from psycopg import IsolationLevel
+        from psycopg.rows import dict_row
+
         with psycopg.connect(self.database_url, connect_timeout=10, row_factory=dict_row) as connection:
             connection.isolation_level = IsolationLevel.READ_COMMITTED
             yield connection
@@ -88,6 +96,7 @@ class BookingStore:
                     ends_at BIGINT NOT NULL CHECK (ends_at > starts_at),
                     hourly_price BIGINT NOT NULL CHECK (hourly_price > 0),
                     total_hourly_price BIGINT CHECK (total_hourly_price > 0),
+                    payment_url TEXT NOT NULL DEFAULT '',
                     capacity INTEGER NOT NULL DEFAULT 1 CHECK (capacity BETWEEN 1 AND 1000),
                     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
                     created_by BIGINT NOT NULL,
@@ -105,7 +114,13 @@ class BookingStore:
                     hours INTEGER NOT NULL CHECK (hours BETWEEN 1 AND 24),
                     hourly_price BIGINT NOT NULL CHECK (hourly_price > 0),
                     total_price BIGINT NOT NULL CHECK (total_price = hourly_price * hours),
-                    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
+                    status TEXT NOT NULL DEFAULT 'pending_payment'
+                        CONSTRAINT bookings_payment_status_check CHECK (
+                            status IN ('pending_payment', 'pending_confirmation', 'active', 'cancelled', 'rejected')
+                        ),
+                    payment_url TEXT NOT NULL DEFAULT '',
+                    reviewed_by BIGINT,
+                    reviewed_at BIGINT,
                     request_key TEXT NOT NULL UNIQUE,
                     created_at BIGINT NOT NULL,
                     cancelled_at BIGINT
@@ -122,6 +137,26 @@ class BookingStore:
                 INSERT INTO track_info (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
                 ALTER TABLE availability ADD COLUMN IF NOT EXISTS total_hourly_price
                     BIGINT CHECK (total_hourly_price > 0);
+                ALTER TABLE availability ADD COLUMN IF NOT EXISTS payment_url TEXT NOT NULL DEFAULT '';
+                ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_url TEXT NOT NULL DEFAULT '';
+                ALTER TABLE bookings ADD COLUMN IF NOT EXISTS reviewed_by BIGINT;
+                ALTER TABLE bookings ADD COLUMN IF NOT EXISTS reviewed_at BIGINT;
+                DO $booking_status$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conrelid = 'bookings'::regclass AND conname = 'bookings_payment_status_check'
+                    ) THEN
+                        ALTER TABLE bookings DROP CONSTRAINT IF EXISTS bookings_status_check;
+                        ALTER TABLE bookings ADD CONSTRAINT bookings_payment_status_check CHECK (
+                            status IN ('pending_payment', 'pending_confirmation', 'active', 'cancelled', 'rejected')
+                        );
+                    END IF;
+                END;
+                $booking_status$;
+                ALTER TABLE bookings ALTER COLUMN status SET DEFAULT 'pending_payment';
+                CREATE INDEX IF NOT EXISTS bookings_reserved_time ON bookings(starts_at, ends_at)
+                    WHERE status IN ('pending_payment', 'pending_confirmation', 'active');
             """)
 
     def track_info(self) -> TrackInfo:
@@ -140,7 +175,9 @@ class BookingStore:
     @staticmethod
     def _remaining(connection: Connection, starts_at: int, ends_at: int, capacity: int) -> int:
         bookings = connection.execute(
-            "SELECT starts_at, ends_at FROM bookings WHERE status = 'active' AND starts_at < %s AND ends_at > %s",
+            """SELECT starts_at, ends_at FROM bookings
+               WHERE status IN ('pending_payment', 'pending_confirmation', 'active')
+                   AND starts_at < %s AND ends_at > %s""",
             (ends_at, starts_at),
         ).fetchall()
         events = []
@@ -156,7 +193,7 @@ class BookingStore:
 
     def add_window(self, *, starts_at: int, ends_at: int, admin_id: int, now: int,
                    capacity: int = 1, total_hourly_price: int | None = None,
-                   hourly_price: int | None = None) -> Availability:
+                   hourly_price: int | None = None, payment_url: str = "") -> Availability:
         """Создаёт окно по общей цене; hourly_price поддерживает прежний тариф с человека."""
         if starts_at <= now or ends_at - starts_at < 3600:
             raise BookingError("Укажи будущее окно не короче часа и положительную цену.")
@@ -171,6 +208,11 @@ class BookingStore:
                 raise BookingError(str(error)) from None
         elif type(hourly_price) is not int or hourly_price <= 0:
             raise BookingError("Укажи положительную общую цену часа.")
+        if payment_url != "":
+            try:
+                payment_url = normalize_payment_url(payment_url)
+            except ValueError as error:
+                raise BookingError(str(error)) from None
         with self.connect() as connection:
             self._lock(connection)
             overlap = connection.execute(
@@ -181,9 +223,9 @@ class BookingStore:
                 raise BookingError("На это время уже есть окно. Посмотри /slots или выбери другое время.")
             row = connection.execute(
                 """INSERT INTO availability
-                   (starts_at, ends_at, hourly_price, created_by, created_at, capacity, total_hourly_price)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *""",
-                (starts_at, ends_at, hourly_price, admin_id, now, capacity, total_hourly_price),
+                   (starts_at, ends_at, hourly_price, created_by, created_at, capacity, total_hourly_price, payment_url)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+                (starts_at, ends_at, hourly_price, admin_id, now, capacity, total_hourly_price, payment_url),
             ).fetchone()
             return Availability.from_row(row)
 
@@ -192,12 +234,26 @@ class BookingStore:
             row = connection.execute("SELECT * FROM availability WHERE id = %s", (window_id,)).fetchone()
             return Availability.from_row(row) if row else None
 
+    def set_payment_url(self, window_id: int, value: str) -> Availability:
+        try:
+            payment_url = normalize_payment_url(value)
+        except ValueError as error:
+            raise BookingError(str(error)) from None
+        with self.connect() as connection:
+            self._lock(connection)
+            row = connection.execute(
+                "UPDATE availability SET payment_url = %s WHERE id = %s RETURNING *", (payment_url, window_id),
+            ).fetchone()
+            if not row:
+                raise BookingError("Окно записи не найдено. Посмотри /slots.")
+            return Availability.from_row(row)
+
     def windows(self, now: int, *, include_closed: bool = False) -> list[Availability]:
         status_filter = "status = 'open'"
         if include_closed:
             status_filter = """(status = 'open' OR EXISTS (
                 SELECT 1 FROM bookings b WHERE b.window_id = availability.id
-                    AND b.status = 'active' AND b.ends_at > %s
+                    AND b.status IN ('pending_payment', 'pending_confirmation', 'active') AND b.ends_at > %s
             ))"""
         parameters = (now, now) if include_closed else (now,)
         with self.connect() as connection:
@@ -238,12 +294,14 @@ class BookingStore:
             self._lock(connection)
             existing = connection.execute("SELECT * FROM bookings WHERE request_key = %s", (request_key,)).fetchone()
             if existing:
-                if existing["user_id"] != user_id or existing["status"] != "active":
+                if existing["user_id"] != user_id or existing["status"] not in RESERVED_STATUSES:
                     raise BookingError("Это подтверждение уже использовано. Начни новую запись: /book.")
                 return Booking.from_row(existing)
             row = connection.execute("SELECT * FROM availability WHERE id = %s AND status = 'open'", (window_id,)).fetchone()
             if not row:
                 raise BookingError("Администратор закрыл это время для записи. Выбери другое: /book.")
+            if not row["payment_url"]:
+                raise BookingError("Администратор ещё не добавил ссылку на сбор для этого окна. Попробуй позже или выбери другое окно.")
             ends_at = starts_at + hours * 3600
             if (not 1 <= hours <= 24 or starts_at <= now or starts_at < row["starts_at"]
                     or ends_at > row["ends_at"] or (starts_at - row["starts_at"]) % 3600):
@@ -255,15 +313,22 @@ class BookingStore:
             booking = connection.execute(
                 """INSERT INTO bookings
                    (window_id, user_id, full_name, username, car_plate, starts_at, ends_at,
-                    hours, hourly_price, total_price, request_key, created_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+                    hours, hourly_price, total_price, request_key, created_at, payment_url)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
                 (window_id, user_id, full_name, username, car_plate, starts_at, ends_at,
-                 hours, row["hourly_price"], expected_price, request_key, now),
+                 hours, row["hourly_price"], expected_price, request_key, now, row["payment_url"]),
             ).fetchone()
             return Booking.from_row(booking)
 
-    def upcoming(self, now: int, *, user_id: int | None = None, limit: int = 10, offset: int = 0) -> list[Booking]:
-        query = "SELECT * FROM bookings WHERE status = 'active' AND ends_at > %s"
+    def upcoming(self, now: int, *, user_id: int | None = None, limit: int = 10, offset: int = 0,
+                 pending_only: bool = False, include_rejected: bool = False) -> list[Booking]:
+        if pending_only:
+            statuses = "('pending_payment', 'pending_confirmation')"
+        elif include_rejected:
+            statuses = "('pending_payment', 'pending_confirmation', 'active', 'rejected')"
+        else:
+            statuses = "('pending_payment', 'pending_confirmation', 'active')"
+        query = f"SELECT * FROM bookings WHERE status IN {statuses} AND ends_at > %s"
         parameters = [now]
         if user_id is not None:
             query += " AND user_id = %s"
@@ -278,11 +343,53 @@ class BookingStore:
             row = connection.execute("SELECT * FROM bookings WHERE id = %s AND user_id = %s", (booking_id, user_id)).fetchone()
             return Booking.from_row(row) if row else None
 
+    def get_booking(self, booking_id: int) -> Booking | None:
+        with self.connect() as connection:
+            row = connection.execute("SELECT * FROM bookings WHERE id = %s", (booking_id,)).fetchone()
+            return Booking.from_row(row) if row else None
+
+    def mark_paid(self, booking_id: int, user_id: int, now: int) -> tuple[Booking, bool]:
+        with self.connect() as connection:
+            self._lock(connection)
+            row = connection.execute("SELECT * FROM bookings WHERE id = %s AND user_id = %s", (booking_id, user_id)).fetchone()
+            if not row or row["status"] not in RESERVED_STATUSES:
+                raise BookingError("Заявка не найдена или уже отменена. Посмотри /my.")
+            if row["status"] != "pending_payment":
+                return Booking.from_row(row), False
+            if row["ends_at"] <= now:
+                raise BookingError("Сеанс уже завершился. Свяжись с администратором для проверки оплаты.")
+            row = connection.execute(
+                "UPDATE bookings SET status = 'pending_confirmation' WHERE id = %s RETURNING *", (booking_id,),
+            ).fetchone()
+            return Booking.from_row(row), True
+
+    def review(self, booking_id: int, admin_id: int, now: int, *, approve: bool) -> tuple[Booking, bool]:
+        with self.connect() as connection:
+            self._lock(connection)
+            row = connection.execute("SELECT * FROM bookings WHERE id = %s", (booking_id,)).fetchone()
+            if not row:
+                raise BookingError("Заявка не найдена.")
+            target = "active" if approve else "rejected"
+            if row["status"] == target:
+                return Booking.from_row(row), False
+            if row["status"] not in PENDING_STATUSES:
+                raise BookingError("Заявка уже рассмотрена или отменена. Обнови список в /admin.")
+            if approve:
+                if row["status"] != "pending_confirmation":
+                    raise BookingError("Участник ещё не сообщил об оплате.")
+                if row["ends_at"] <= now:
+                    raise BookingError("Сеанс уже завершился. Подтвердить эту заявку нельзя.")
+            row = connection.execute(
+                "UPDATE bookings SET status = %s, reviewed_by = %s, reviewed_at = %s WHERE id = %s RETURNING *",
+                (target, admin_id, now, booking_id),
+            ).fetchone()
+            return Booking.from_row(row), True
+
     def cancel(self, booking_id: int, user_id: int, now: int) -> Booking:
         with self.connect() as connection:
             self._lock(connection)
             row = connection.execute("SELECT * FROM bookings WHERE id = %s AND user_id = %s", (booking_id, user_id)).fetchone()
-            if not row or row["status"] != "active":
+            if not row or row["status"] not in RESERVED_STATUSES:
                 raise BookingError("Бронь не найдена или уже отменена. Посмотри /my.")
             if row["starts_at"] <= now:
                 raise BookingError("Сеанс уже начался. Для отмены свяжись с администратором.")
