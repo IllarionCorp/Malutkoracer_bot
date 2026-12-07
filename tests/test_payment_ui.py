@@ -77,6 +77,7 @@ class PaymentUiTests(unittest.IsolatedAsyncioTestCase):
         await self.click(f"confirm:{nonce}")
         self.assertEqual(self.store.create.call_args.kwargs["expected_price"], 600_000)
         self.assertIn("Ожидает оплаты", self.message.reply_text.call_args.args[0])
+        self.assertIn("Ссылка на сбор:\n" + self.window.payment_url, self.message.reply_text.call_args.args[0])
         keyboard = self.message.reply_text.call_args.kwargs["reply_markup"]
         self.assertTrue(any(button.url == self.window.payment_url for row in keyboard.inline_keyboard for button in row))
         self.assertTrue(any(button.callback_data == "paid:7" for row in keyboard.inline_keyboard for button in row))
@@ -100,6 +101,7 @@ class PaymentUiTests(unittest.IsolatedAsyncioTestCase):
                             for row in keyboard.inline_keyboard for button in row))
         self.assertTrue(any(button.url == self.window.payment_url for row in keyboard.inline_keyboard for button in row))
         self.assertIn("Ожидай проверки", self.message.reply_text.call_args.args[0])
+        self.assertIn("Ссылка на сбор:\n" + self.booking.payment_url, self.message.reply_text.call_args.args[0])
         self.store.review.assert_not_called()
 
     async def test_non_admin_cannot_review_or_change_link(self):
