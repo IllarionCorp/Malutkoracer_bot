@@ -2,11 +2,12 @@ from datetime import date, datetime
 import logging
 import secrets
 
-from telegram import BotCommand, InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard, Message, Update
+from telegram import BotCommand, InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard, InputFile, Message, Update
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .config import Settings
+from .exports import roster_markdown
 from .payments import PENDING_STATUSES, RESERVED_STATUSES, STATUS_LABELS, normalize_payment_url
 from .pricing import per_car_hourly_price
 from .service import BookingService, money, normalize_map_url, normalize_plate, parse_price
@@ -395,6 +396,7 @@ class TrackBot:
             [Button("Окна записи", callback_data="admin:slots:0")],
             [Button("Все брони", callback_data="admin:bookings:0")],
             [Button("Зрители", callback_data="admin:spectators:0")],
+            [Button("Выгрузить список .md", callback_data="admin:export:0")],
             [Button("Заявки и проверка оплаты", callback_data="admin:pending:0")],
             [Button("Изменить правила", callback_data="admin:rules")],
             [Button("Изменить схему проезда", callback_data="admin:directions")],
@@ -405,6 +407,34 @@ class TrackBot:
         self.new_flow(context, "admin_day")
         example = self.service.now().strftime("%d.%m.%Y")
         await message.reply_text(f"На какую дату открыть запись?\nУкажи ДД.ММ.ГГГГ, например {example}.\n\n/cancel — прервать ввод.")
+
+    async def show_export_windows(self, message: Message, page: int) -> None:
+        windows = self.store.export_windows(limit=PAGE_SIZE + 1, offset=page * PAGE_SIZE)
+        rows = [[Button(f"#{window.id} · {self.local(window.starts_at)} — {self.local(window.ends_at)}",
+                        callback_data=f"admin:export_window:{window.id}")]
+                for window in windows[:PAGE_SIZE]]
+        navigation = []
+        if page:
+            navigation.append(Button("← Назад", callback_data=f"admin:export:{page - 1}"))
+        if len(windows) > PAGE_SIZE:
+            navigation.append(Button("Дальше →", callback_data=f"admin:export:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        rows.append([Button("Управление", callback_data="admin:menu")])
+        await message.reply_text("Выбери окно для выгрузки участников и зрителей в .md.\n"
+                                 "Доступны также закрытые и прошедшие окна." if windows else "Окон для выгрузки пока нет.",
+                                 reply_markup=Keyboard(rows))
+
+    async def send_roster(self, message: Message, window_id: int) -> None:
+        window, participants, spectators = self.store.window_roster(window_id)
+        content = roster_markdown(window, participants, spectators, self.settings.timezone)
+        filename = f"roster-{self.local(window.starts_at, '%Y-%m-%d')}-window-{window.id}.md"
+        await message.reply_document(
+            document=InputFile(content.encode("utf-8"), filename=filename),
+            caption=f"Участники и зрители · окно #{window.id}\n"
+                    f"{self.local(window.starts_at)} — {self.local(window.ends_at)}\n"
+                    "Участники с подтверждёнными бронями и действующие записи зрителей.",
+        )
 
     async def show_windows(self, message: Message, page: int) -> None:
         windows = self.store.windows(int(self.service.now().timestamp()))
@@ -704,6 +734,10 @@ class TrackBot:
                 await self.show_bookings(message, user_id, max(0, int(parts[2])), admin=True)
             case "spectators":
                 await self.show_spectators(message, user_id, max(0, int(parts[2])), admin=True)
+            case "export":
+                await self.show_export_windows(message, max(0, int(parts[2])))
+            case "export_window":
+                await self.send_roster(message, int(parts[2]))
             case "pending":
                 await self.show_bookings(message, user_id, max(0, int(parts[2])), admin=True, pending_only=True)
             case "payment":
