@@ -306,6 +306,31 @@ class BookingStore:
             cursor = connection.execute("UPDATE availability SET status = 'closed' WHERE id = %s AND status = 'open'", (window_id,))
             return cursor.rowcount == 1
 
+    def export_windows(self, *, limit: int = 6, offset: int = 0) -> list[Availability]:
+        with self.connect() as connection:
+            return [Availability.from_row(row) for row in connection.execute(
+                "SELECT * FROM availability ORDER BY starts_at DESC, id DESC LIMIT %s OFFSET %s",
+                (limit, offset),
+            )]
+
+    def window_roster(self, window_id: int) -> tuple[Availability, list[Booking], list[SpectatorBooking]]:
+        with self.connect() as connection:
+            # Обе группы читаются из одного снимка, без блокировки записи новых броней.
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            window = connection.execute("SELECT * FROM availability WHERE id = %s", (window_id,)).fetchone()
+            if not window:
+                raise BookingError("Окно записи не найдено.")
+            participants = [Booking.from_row(row) for row in connection.execute(
+                """SELECT * FROM bookings WHERE window_id = %s AND status = 'active'
+                   ORDER BY starts_at, ends_at, car_plate, id""",
+                (window_id,),
+            )]
+            spectators = [SpectatorBooking.from_row(row) for row in connection.execute(
+                SPECTATOR_SELECT + " WHERE s.window_id = %s AND s.status = 'active' ORDER BY s.car_plate, s.id",
+                (window_id,),
+            )]
+            return Availability.from_row(window), participants, spectators
+
     def remaining(self, starts_at: int, ends_at: int, capacity: int) -> int:
         with self.connect() as connection:
             return self._remaining(connection, starts_at, ends_at, capacity)
