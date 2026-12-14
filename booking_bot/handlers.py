@@ -4,10 +4,11 @@ import secrets
 
 from telegram import BotCommand, InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard, InputFile, Message, Update
 from telegram.error import TelegramError
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 from .config import Settings
 from .exports import roster_markdown
+from .notifications import WindowNotifier
 from .payments import PENDING_STATUSES, RESERVED_STATUSES, STATUS_LABELS, normalize_payment_url
 from .pricing import per_car_hourly_price
 from .service import BookingService, money, normalize_map_url, normalize_plate, parse_price
@@ -31,6 +32,10 @@ class TrackBot:
 
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.settings.admin_ids
+
+    async def remember_user(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
+            self.store.remember_user(update.effective_user.id, int(self.service.now().timestamp()))
 
     def local(self, timestamp: int, pattern: str = "%d.%m.%Y %H:%M") -> str:
         return datetime.fromtimestamp(timestamp, self.settings.timezone).strftime(pattern)
@@ -91,7 +96,8 @@ class TrackBot:
             f"{self.settings.track_name}\n\nВыбери свободное время, количество часов и укажи госномер. "
             f"Я покажу стоимость и ссылку на сбор. После оплаты бронь подтвердит администратор.\n\n"
             f"Можно записаться зрителем бесплатно: выбери окно и введи госномер. "
-            f"До {SPECTATOR_CAPACITY} машин зрителей на окно.\n\nВремя: {self.settings.timezone.key}.",
+            f"До {SPECTATOR_CAPACITY} машин зрителей на окно.\n\n"
+            f"Я сообщу о новых окнах и закрытии записи.\n\nВремя: {self.settings.timezone.key}.",
             reply_markup=self.main_keyboard(update.effective_user.id),
         )
 
@@ -394,6 +400,7 @@ class TrackBot:
         await message.reply_text("Управление гоночным треком", reply_markup=Keyboard([
             [Button("Добавить окно записи", callback_data="admin:add")],
             [Button("Окна записи", callback_data="admin:slots:0")],
+            [Button("Оповестить о новом окне", callback_data="admin:announce_windows:0")],
             [Button("Все брони", callback_data="admin:bookings:0")],
             [Button("Зрители", callback_data="admin:spectators:0")],
             [Button("Выгрузить список .md", callback_data="admin:export:0")],
@@ -444,6 +451,8 @@ class TrackBot:
                 for window in shown]
         rows.extend([[Button(f"Ссылка на сбор для окна #{window.id}", callback_data=f"admin:payment:{window.id}")]
                      for window in shown])
+        rows.extend([[Button(f"Оповестить об окне #{window.id}", callback_data=f"admin:announce:{window.id}")]
+                     for window in shown if window.starts_at > int(self.service.now().timestamp())])
         navigation = []
         if page:
             navigation.append(Button("← Назад", callback_data=f"admin:slots:{page - 1}"))
@@ -453,6 +462,24 @@ class TrackBot:
             rows.append(navigation)
         rows.append([Button("Управление", callback_data="admin:menu")])
         await message.reply_text(text or "Окон записи пока нет. Добавь первое: /addslot.", reply_markup=Keyboard(rows))
+
+    async def show_announcement_windows(self, message: Message, page: int) -> None:
+        now = int(self.service.now().timestamp())
+        windows = [window for window in self.store.windows(now) if window.starts_at > now]
+        shown = windows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        rows = [[Button(f"#{window.id} · {self.local(window.starts_at)} — {self.local(window.ends_at, '%H:%M')}",
+                        callback_data=f"admin:announce:{window.id}")]
+                for window in shown]
+        navigation = []
+        if page:
+            navigation.append(Button("← Назад", callback_data=f"admin:announce_windows:{page - 1}"))
+        if len(windows) > (page + 1) * PAGE_SIZE:
+            navigation.append(Button("Дальше →", callback_data=f"admin:announce_windows:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        rows.append([Button("Управление", callback_data="admin:menu")])
+        await message.reply_text("Выбери окно: оповещение будет отправлено всем пользователям." if shown else
+                                 "Нет предстоящих открытых окон для оповещения.", reply_markup=Keyboard(rows))
 
     async def text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
@@ -517,7 +544,8 @@ class TrackBot:
                         f"Общая цена часа: {money(flow['total_hourly_price'])}\n"
                         f"Максимум машин: {flow['capacity']}\n"
                         f"С человека: {money(flow['hourly_price'])}/ч{rounding}\n"
-                        f"Ссылка на сбор: {flow['payment_url']}",
+                        f"Ссылка на сбор: {flow['payment_url']}\n\n"
+                        "После создания нажми «Оповестить о новом окне», чтобы запустить рассылку.",
                         reply_markup=Keyboard([[Button("Открыть запись", callback_data=f"admin:save:{flow['nonce']}")],
                                                [Button("Отмена", callback_data="admin:menu")]]),
                     )
@@ -770,6 +798,19 @@ class TrackBot:
                                          ]))
             case "slots":
                 await self.show_windows(message, max(0, int(parts[2])))
+            case "announce_windows":
+                await self.show_announcement_windows(message, max(0, int(parts[2])))
+            case "announce":
+                count = self.store.announce_window(int(parts[2]), int(self.service.now().timestamp()))
+                if count is None:
+                    text = "Оповещение об этом окне уже запущено. Повторная рассылка не создавалась."
+                elif count == 0:
+                    text = "Пока нет получателей. Пользователям нужно запустить бота через /start."
+                else:
+                    text = f"Оповещение о новом окне запущено. Получателей: {count}."
+                await message.reply_text(text, reply_markup=Keyboard([
+                    [Button("Управление", callback_data="admin:menu")],
+                ]))
             case "save":
                 flow = self.flow(context, "admin_confirm")
                 if parts[2] != flow["nonce"]:
@@ -780,12 +821,16 @@ class TrackBot:
                                                payment_url=flow["payment_url"],
                                                now=int(self.service.now().timestamp()))
                 context.user_data.pop("flow", None)
-                await message.reply_text(f"Запись открыта! Окно #{window.id}\n{self.window_text(window, admin=True)}")
+                await message.reply_text(f"Запись открыта! Окно #{window.id}\n{self.window_text(window, admin=True)}",
+                                         reply_markup=Keyboard([
+                                             [Button("Оповестить о новом окне", callback_data=f"admin:announce:{window.id}")],
+                                         ]))
                 await self.show_admin(message)
             case "closeask":
                 window = self.service.window(int(parts[2]))
                 await message.reply_text(
-                    "Закрыть это окно для новых записей? Уже созданные брони сохранятся.\n\n" + self.window_text(window, admin=True),
+                    "Закрыть это окно для новых записей? Уже созданные брони сохранятся. "
+                    "Пользователи получат оповещение.\n\n" + self.window_text(window, admin=True),
                     reply_markup=Keyboard([[Button("Закрыть запись", callback_data=f"admin:close:{window.id}")],
                                            [Button("Оставить открытым", callback_data="admin:slots:0")]]),
                 )
@@ -843,11 +888,19 @@ async def post_init(application: Application) -> None:
         BotCommand("my", "Мои брони"), BotCommand("cancel", "Прервать ввод"),
         BotCommand("id", "Мой Telegram ID"), BotCommand("help", "Помощь"),
     ])
+    application.bot_data["window_notifier"].start(application.bot)
+
+
+async def post_stop(application: Application) -> None:
+    await application.bot_data["window_notifier"].stop()
 
 
 def build_application(settings: Settings, service: BookingService) -> Application:
     handlers = TrackBot(settings, service)
-    application = Application.builder().token(settings.token).concurrent_updates(False).post_init(post_init).build()
+    application = (Application.builder().token(settings.token).concurrent_updates(False)
+                   .post_init(post_init).post_stop(post_stop).build())
+    application.bot_data["window_notifier"] = WindowNotifier(settings, service.store)
+    application.add_handler(TypeHandler(Update, handlers.remember_user), group=-1)
     commands = {
         "start": handlers.start, "help": handlers.help, "id": handlers.identity,
         "cancel": handlers.abort, "book": handlers.book_command, "my": handlers.my_command,
