@@ -4,10 +4,11 @@ import secrets
 
 from telegram import BotCommand, InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard, InputFile, Message, Update
 from telegram.error import TelegramError
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 from .config import Settings
 from .exports import roster_markdown
+from .notifications import WindowNotifier
 from .payments import PENDING_STATUSES, RESERVED_STATUSES, STATUS_LABELS, normalize_payment_url
 from .pricing import per_car_hourly_price
 from .service import BookingService, money, normalize_map_url, normalize_plate, parse_price
@@ -31,6 +32,10 @@ class TrackBot:
 
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.settings.admin_ids
+
+    async def remember_user(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_chat and update.effective_chat.type == "private" and update.effective_user:
+            self.store.remember_user(update.effective_user.id, int(self.service.now().timestamp()))
 
     def local(self, timestamp: int, pattern: str = "%d.%m.%Y %H:%M") -> str:
         return datetime.fromtimestamp(timestamp, self.settings.timezone).strftime(pattern)
@@ -91,7 +96,8 @@ class TrackBot:
             f"{self.settings.track_name}\n\nВыбери свободное время, количество часов и укажи госномер. "
             f"Я покажу стоимость и ссылку на сбор. После оплаты бронь подтвердит администратор.\n\n"
             f"Можно записаться зрителем бесплатно: выбери окно и введи госномер. "
-            f"До {SPECTATOR_CAPACITY} машин зрителей на окно.\n\nВремя: {self.settings.timezone.key}.",
+            f"До {SPECTATOR_CAPACITY} машин зрителей на окно.\n\n"
+            f"Я сообщу о новых окнах и закрытии записи.\n\nВремя: {self.settings.timezone.key}.",
             reply_markup=self.main_keyboard(update.effective_user.id),
         )
 
@@ -517,7 +523,8 @@ class TrackBot:
                         f"Общая цена часа: {money(flow['total_hourly_price'])}\n"
                         f"Максимум машин: {flow['capacity']}\n"
                         f"С человека: {money(flow['hourly_price'])}/ч{rounding}\n"
-                        f"Ссылка на сбор: {flow['payment_url']}",
+                        f"Ссылка на сбор: {flow['payment_url']}\n\n"
+                        "После подтверждения пользователи получат оповещение.",
                         reply_markup=Keyboard([[Button("Открыть запись", callback_data=f"admin:save:{flow['nonce']}")],
                                                [Button("Отмена", callback_data="admin:menu")]]),
                     )
@@ -785,7 +792,8 @@ class TrackBot:
             case "closeask":
                 window = self.service.window(int(parts[2]))
                 await message.reply_text(
-                    "Закрыть это окно для новых записей? Уже созданные брони сохранятся.\n\n" + self.window_text(window, admin=True),
+                    "Закрыть это окно для новых записей? Уже созданные брони сохранятся. "
+                    "Пользователи получат оповещение.\n\n" + self.window_text(window, admin=True),
                     reply_markup=Keyboard([[Button("Закрыть запись", callback_data=f"admin:close:{window.id}")],
                                            [Button("Оставить открытым", callback_data="admin:slots:0")]]),
                 )
@@ -843,11 +851,19 @@ async def post_init(application: Application) -> None:
         BotCommand("my", "Мои брони"), BotCommand("cancel", "Прервать ввод"),
         BotCommand("id", "Мой Telegram ID"), BotCommand("help", "Помощь"),
     ])
+    application.bot_data["window_notifier"].start(application.bot)
+
+
+async def post_stop(application: Application) -> None:
+    await application.bot_data["window_notifier"].stop()
 
 
 def build_application(settings: Settings, service: BookingService) -> Application:
     handlers = TrackBot(settings, service)
-    application = Application.builder().token(settings.token).concurrent_updates(False).post_init(post_init).build()
+    application = (Application.builder().token(settings.token).concurrent_updates(False)
+                   .post_init(post_init).post_stop(post_stop).build())
+    application.bot_data["window_notifier"] = WindowNotifier(settings, service.store)
+    application.add_handler(TypeHandler(Update, handlers.remember_user), group=-1)
     commands = {
         "start": handlers.start, "help": handlers.help, "id": handlers.identity,
         "cancel": handlers.abort, "book": handlers.book_command, "my": handlers.my_command,
