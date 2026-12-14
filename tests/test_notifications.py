@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-from telegram import Update
+from telegram import Message, Update
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
 from telegram.ext import TypeHandler
 
@@ -15,7 +15,7 @@ from booking_bot.config import Settings
 from booking_bot.handlers import TrackBot, build_application, post_init, post_stop
 from booking_bot.notifications import WindowNotifier
 from booking_bot.service import BookingService
-from booking_bot.storage import Availability, BookingStore, WindowNotification
+from booking_bot.storage import Availability, BookingError, BookingStore, WindowNotification
 
 
 class WindowNotificationTests(unittest.IsolatedAsyncioTestCase):
@@ -30,6 +30,73 @@ class WindowNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.store = MagicMock(spec=BookingStore)
         self.notifier = WindowNotifier(self.settings, self.store)
         self.bot = SimpleNamespace(send_message=AsyncMock())
+        self.handler = TrackBot(self.settings, BookingService(self.settings, self.store, clock=lambda: self.now))
+        self.store.windows.return_value = [self.window]
+        self.store.get_window.return_value = self.window
+        self.store.add_window.return_value = self.window
+        self.message = MagicMock(spec=Message)
+        self.message.chat = SimpleNamespace(type="private")
+        self.message.reply_text = AsyncMock()
+        self.user = SimpleNamespace(id=1)
+        self.query = SimpleNamespace(message=self.message, data="", answer=AsyncMock())
+        self.update = SimpleNamespace(callback_query=self.query, effective_user=self.user)
+        self.context = SimpleNamespace(user_data={}, bot=self.bot)
+
+    async def click(self, data):
+        self.query.data = data
+        await self.handler.callback(self.update, self.context)
+
+    def callbacks(self):
+        keyboard = self.message.reply_text.call_args.kwargs["reply_markup"]
+        return [button.callback_data for row in keyboard.inline_keyboard for button in row]
+
+    async def test_admin_can_choose_window_to_announce_from_menu_and_windows(self):
+        await self.click("admin:menu")
+        self.assertIn("admin:announce_windows:0", self.callbacks())
+        await self.click("admin:announce_windows:0")
+        self.assertIn("admin:announce:7", self.callbacks())
+        await self.click("admin:slots:0")
+        self.assertIn("admin:announce:7", self.callbacks())
+
+    async def test_manual_button_queues_announcement_instead_of_sending_in_callback(self):
+        self.store.announce_window.return_value = 2
+        await self.click("admin:announce:7")
+        self.store.announce_window.assert_called_once_with(7, int(self.now.timestamp()))
+        self.assertIn("Получателей: 2", self.message.reply_text.call_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_non_admin_cannot_select_or_send_announcement(self):
+        self.user.id = 20
+        for data in ("admin:announce_windows:0", "admin:announce:7"):
+            await self.click(data)
+            self.assertIn("администратору", self.message.reply_text.call_args.args[0])
+        self.store.windows.assert_not_called()
+        self.store.announce_window.assert_not_called()
+
+    async def test_duplicate_and_empty_broadcast_have_clear_feedback(self):
+        for count, text in ((None, "уже запущено"), (0, "Пока нет получателей")):
+            with self.subTest(count=count):
+                self.store.announce_window.return_value = count
+                await self.click("admin:announce:7")
+                self.assertIn(text, self.message.reply_text.call_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_closed_window_error_is_shown_without_sending(self):
+        self.store.announce_window.side_effect = BookingError("Для оповещения выбери открытое окно.")
+        await self.click("admin:announce:7")
+        self.assertIn("открытое окно", self.message.reply_text.call_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_created_window_offers_manual_notification_button(self):
+        flow = self.handler.new_flow(self.context, "admin_confirm", starts_at=self.window.starts_at,
+                                     ends_at=self.window.ends_at, total_hourly_price=1_200_000,
+                                     capacity=6, payment_url=self.window.payment_url)
+        await self.click(f"admin:save:{flow['nonce']}")
+        created_message = self.message.reply_text.call_args_list[0]
+        keyboard = created_message.kwargs["reply_markup"]
+        self.assertIn("admin:announce:7", [button.callback_data for row in keyboard.inline_keyboard for button in row])
+        self.store.announce_window.assert_not_called()
+        self.bot.send_message.assert_not_awaited()
 
     async def test_open_notice_contains_local_times_price_and_both_booking_choices(self):
         text, keyboard = self.notifier.message(self.notification)

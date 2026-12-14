@@ -184,6 +184,11 @@ class BookingStore:
                     UNIQUE (window_id, user_id, event)
                 );
                 CREATE INDEX IF NOT EXISTS window_notifications_user ON window_notifications(user_id);
+                ALTER TABLE availability ADD COLUMN IF NOT EXISTS announced_at BIGINT;
+                UPDATE availability a SET announced_at = a.created_at
+                    WHERE a.announced_at IS NULL AND EXISTS (
+                        SELECT 1 FROM window_notifications n WHERE n.window_id = a.id AND n.event = 'opened'
+                    );
                 INSERT INTO bot_users (user_id, first_seen_at, last_seen_at)
                     SELECT user_id, MIN(created_at), MAX(created_at) FROM (
                         SELECT user_id, created_at FROM bookings
@@ -234,13 +239,27 @@ class BookingStore:
             )
 
     @staticmethod
-    def _queue_window_notifications(connection: Connection, window_id: int, event: str) -> None:
-        connection.execute(
+    def _queue_window_notifications(connection: Connection, window_id: int, event: str) -> int:
+        cursor = connection.execute(
             """INSERT INTO window_notifications (window_id, user_id, event)
                SELECT %s, user_id, %s FROM bot_users WHERE can_notify ORDER BY user_id
                ON CONFLICT (window_id, user_id, event) DO NOTHING""",
             (window_id, event),
         )
+        return cursor.rowcount
+
+    def announce_window(self, window_id: int, now: int) -> int | None:
+        with self.connect() as connection:
+            self._lock(connection)
+            window = connection.execute("SELECT * FROM availability WHERE id = %s", (window_id,)).fetchone()
+            if not window or window["status"] != "open" or window["starts_at"] <= now:
+                raise BookingError("Для оповещения выбери открытое окно, которое ещё не началось.")
+            if window["announced_at"] is not None:
+                return None
+            count = self._queue_window_notifications(connection, window_id, "opened")
+            if count:
+                connection.execute("UPDATE availability SET announced_at = %s WHERE id = %s", (now, window_id))
+            return count
 
     def next_window_notification(self) -> WindowNotification | None:
         with self.connect() as connection:
@@ -330,7 +349,6 @@ class BookingStore:
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
                 (starts_at, ends_at, hourly_price, admin_id, now, capacity, total_hourly_price, payment_url),
             ).fetchone()
-            self._queue_window_notifications(connection, row["id"], "opened")
             return Availability.from_row(row)
 
     def get_window(self, window_id: int) -> Availability | None:

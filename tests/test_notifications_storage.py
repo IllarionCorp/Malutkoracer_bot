@@ -3,7 +3,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 
-from booking_bot.storage import BookingStore
+from booking_bot.storage import BookingError, BookingStore
 from tests.test_booking import BookingFixture
 
 
@@ -21,11 +21,13 @@ class WindowNotificationStorageTests(BookingFixture, unittest.TestCase):
             self.store.complete_window_notification(notification.id)
         self.fail("Очередь не завершилась")
 
-    def test_all_known_users_including_users_without_bookings_receive_open_and_close(self):
+    def test_creation_is_silent_and_manual_announcement_reaches_all_known_users(self):
         self.remember(20)
         self.remember(20)
         self.remember(21)
         window = self.window()
+        self.assertIsNone(self.store.next_window_notification())
+        self.assertEqual(self.store.announce_window(window.id, int(self.now.timestamp())), 2)
         self.assertEqual(self.drain(), [(20, "opened", window.id), (21, "opened", window.id)])
         self.assertTrue(self.store.close_window(window.id))
         self.assertFalse(self.store.close_window(window.id))
@@ -46,12 +48,14 @@ class WindowNotificationStorageTests(BookingFixture, unittest.TestCase):
         self.assertFalse(users[0]["can_notify"])
         reopened.remember_user(20, now + 120)
         window = self.window()
+        self.assertEqual(self.store.announce_window(window.id, now + 120), 1)
         self.assertEqual(self.drain(), [(20, "opened", window.id)])
 
     def test_blocked_recipient_is_removed_from_pending_and_future_broadcasts(self):
         self.remember(20)
         self.remember(21)
         window = self.window()
+        self.store.announce_window(window.id, int(self.now.timestamp()))
         self.store.disable_notifications(20)
         self.assertEqual(self.drain(), [(21, "opened", window.id)])
         self.store.close_window(window.id)
@@ -62,6 +66,7 @@ class WindowNotificationStorageTests(BookingFixture, unittest.TestCase):
     def test_pending_broadcasts_survive_reopening_store_in_event_order(self):
         self.remember(20)
         window = self.window()
+        self.store.announce_window(window.id, int(self.now.timestamp()))
         self.store.close_window(window.id)
         reopened = BookingStore(self.settings.database_url)
         reopened.initialize()
@@ -91,13 +96,16 @@ class WindowNotificationStorageTests(BookingFixture, unittest.TestCase):
         self.store.close_window(window.id)
         self.assertEqual(self.drain(), [(1, "closed", window.id), (21, "closed", window.id)])
 
-    def test_failed_creation_does_not_leave_window_or_partial_broadcast(self):
+    def test_failed_manual_announcement_rolls_back_queue_and_allows_retry(self):
         self.remember(20)
+        window = self.window()
         with patch.object(self.store, "_queue_window_notifications", side_effect=RuntimeError("queue unavailable")):
             with self.assertRaises(RuntimeError):
-                self.window()
-        self.assertEqual(self.store.windows(int(self.now.timestamp())), [])
+                self.store.announce_window(window.id, int(self.now.timestamp()))
+        self.assertEqual(self.store.windows(int(self.now.timestamp())), [window])
         self.assertIsNone(self.store.next_window_notification())
+        self.assertEqual(self.store.announce_window(window.id, int(self.now.timestamp())), 1)
+        self.assertEqual(self.drain(), [(20, "opened", window.id)])
 
     def test_failed_closing_rolls_back_window_state_and_broadcast(self):
         self.remember(20)
@@ -110,6 +118,59 @@ class WindowNotificationStorageTests(BookingFixture, unittest.TestCase):
         self.assertIsNone(self.store.next_window_notification())
         self.assertTrue(self.store.close_window(window.id))
         self.assertEqual(self.drain(), [(20, "closed", window.id)])
+
+    def test_manual_announcement_is_not_repeated_after_delivery_or_restart(self):
+        self.remember(20)
+        window = self.window()
+        self.assertEqual(self.store.announce_window(window.id, int(self.now.timestamp())), 1)
+        self.assertIsNone(self.store.announce_window(window.id, int(self.now.timestamp())))
+        self.assertEqual(self.drain(), [(20, "opened", window.id)])
+        reopened = BookingStore(self.settings.database_url)
+        reopened.initialize()
+        self.assertIsNone(reopened.announce_window(window.id, int(self.now.timestamp())))
+        self.assertIsNone(reopened.next_window_notification())
+
+    def test_concurrent_manual_announcements_enqueue_once(self):
+        self.remember(20)
+        window = self.window()
+        barrier = Barrier(2)
+
+        def announce(_):
+            barrier.wait(timeout=20)
+            return self.store.announce_window(window.id, int(self.now.timestamp()))
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(announce, range(2)))
+        self.assertEqual(results.count(1), 1)
+        self.assertEqual(results.count(None), 1)
+        self.assertEqual(self.drain(), [(20, "opened", window.id)])
+
+    def test_announcement_with_no_recipients_can_be_retried(self):
+        window = self.window()
+        self.assertEqual(self.store.announce_window(window.id, int(self.now.timestamp())), 0)
+        self.remember(20)
+        self.assertEqual(self.store.announce_window(window.id, int(self.now.timestamp())), 1)
+
+    def test_unavailable_windows_cannot_be_announced(self):
+        window = self.window()
+        self.store.close_window(window.id)
+        now = int(self.now.timestamp())
+        for window_id in (window.id, 999_999):
+            with self.assertRaises(BookingError):
+                self.store.announce_window(window_id, now)
+        other = self.window()
+        with self.assertRaises(BookingError):
+            self.store.announce_window(other.id, other.starts_at)
+
+    def test_pending_legacy_automatic_announcement_is_not_queued_again_after_update(self):
+        self.remember(20)
+        window = self.window()
+        with self.store.connect() as connection:
+            self.store._queue_window_notifications(connection, window.id, "opened")
+            connection.execute("ALTER TABLE availability DROP COLUMN announced_at")
+        self.store.initialize()
+        self.assertIsNone(self.store.announce_window(window.id, int(self.now.timestamp())))
+        self.assertEqual(self.drain(), [(20, "opened", window.id)])
 
     def test_concurrent_close_creates_one_notification_per_user(self):
         self.remember(20)
